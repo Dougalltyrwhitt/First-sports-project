@@ -1,0 +1,243 @@
+# Lower-tier tennis pricing model (starter project)
+
+A beginner-friendly Python project that rates every men's professional tennis
+player (ITF M15/M25, Challenger and ATP tour) with a surface-aware Elo model,
+turns those ratings into win probabilities, tests them honestly, and gives you
+tools to compare them with bookie prices and paper-trade before risking money.
+
+Every script is short and heavily commented. Read them in order: the comments
+are the lesson.
+
+---
+
+## The honest summary first
+
+- **This model is not sharper than the market yet.** A plain Elo model is a
+  solid foundation and clearly beats ATP rankings (results below). But
+  published research and practical experience both say plain Elo usually
+  falls short of sharp closing prices on the main tour. The question is how
+  close it gets at Challenger/ITF level, where markets are softer, and the
+  only way to find out is to log real odds (step 6).
+- **The free results data stops on 1 June 2026.** The model can't see
+  anything since then: form, injuries, new players. See
+  [Keeping data current](#keeping-data-current). Until that's fixed, use it to
+  learn and to paper-trade, not to bet real money.
+- **Free historical Challenger/ITF odds basically don't exist.** The free
+  odds files (tennis-data.co.uk) cover the ATP tour only. For lower tiers you
+  build your own odds history by logging prices.
+- **Lower-tier tennis has real practical problems.** Low bet limits, accounts
+  limited quickly if you win, retirements, and match-fixing (see
+  [Risks](#risks-specific-to-lower-tier-tennis)).
+
+---
+
+## Results so far (tested on 2024 to mid-2026, games the model never tuned on)
+
+Tuned on 2021 to 2023, tested on 60,320 matches from 2024 onwards. Both players
+needed 20+ previous matches; retirements were excluded. Lower is better for log
+loss. A coin flip scores 0.693.
+
+| Level        | Matches | Elo log loss | Rankings-only log loss | Elo picks winner |
+|--------------|--------:|-------------:|-----------------------:|-----------------:|
+| All          | 60,320  | 0.597        | 0.637                  | 67.4%            |
+| ITF M15      | 15,809  | 0.593        | 0.639                  | 68.2%            |
+| ITF M25      | 11,523  | 0.558        | 0.608                  | 71.1%            |
+| Challenger   | 22,917  | 0.614        | 0.644                  | 65.7%            |
+| ATP tour     | 4,755   | 0.618        | 0.660                  | 65.3%            |
+
+The model is also well **calibrated**: when it says a favourite wins 70-75% of
+the time, favourites in that group won 71.4%. Best settings: K scale 250,
+surface weight 0.25.
+
+Checks done for hidden mistakes:
+- **No lookahead.** Re-running the model with every result after 1 Jan 2025
+  deleted gives identical predictions for every match before that date.
+  Each prediction only uses earlier results.
+- **No winner leakage.** The data lists the winner first. Picking a random
+  side for each match and scoring that gives the same accuracy (67.9%).
+- **Data sanity.** No duplicate matches. Walkovers removed. Surface names
+  tidied up.
+
+"Beats rankings" is the minimum bar. "Beats the bookie" is the real one, and it
+is still unmeasured for Challenger/ITF.
+
+---
+
+## Setup (once)
+
+1. Install Python 3.10 or newer from python.org.
+2. Open a terminal in this folder and run:
+   ```
+   pip install -r requirements.txt
+   ```
+
+## How to use it, in order
+
+| Step | Command | What it does |
+|------|---------|--------------|
+| 1 | `python download_data.py` | Downloads results 2015-2026 into `data/` (about 50 MB) |
+| 2 | `python evaluate.py` | Tunes and tests the model (takes about 2 minutes). Saves the best settings |
+| 3 | `python elo_model.py` | Saves current ratings to `outputs/ratings.csv` and prints the top players |
+| 4 | `python market_check.py` | Compares the model with Pinnacle on ATP tour matches (needs odds files, see below) |
+| 5 | `python price_match.py "Name One" "Name Two" clay --odds 1.85 1.95 --log` | Prices a match, shows the edge, logs it |
+| 6 | `python tracker.py` | Paper-trading report: profit, closing line value, model vs market |
+| - | `python betting_math.py` | Worked example of the betting maths |
+
+---
+
+## The concepts, in plain language
+
+**Implied probability.** Decimal odds of 2.50 mean "a $1 bet returns $2.50".
+The price implies the bookie thinks the chance is 1 / 2.50 = 40%.
+
+**The bookie's margin.** Add up both players' implied probabilities and you get
+more than 100%. For example, 1.80 and 2.00 give 55.6% + 50.0% = 105.6%. The
+extra 5.6% is the bookie's built-in profit. **Removing the margin** means
+scaling both back so they add to 100%. That gives the market's honest opinion:
+52.6% and 47.4%. Lower-tier tennis margins are often 6-8%, versus 2-3% at
+Pinnacle on big matches. That's a big hurdle to clear.
+
+**Expected value (EV).** EV per $1 = your probability x odds - 1. If you think
+a player wins 55% of the time and the price is 2.00, EV = +10 cents per dollar.
+EV is only as good as your probability. If your model is worse than the market,
+most "value" it finds is the model's error. That's why `price_match.py` refuses
+to suggest bets when the model and market disagree by more than 10 points.
+
+**Kelly staking.** Full Kelly says to stake edge / (odds - 1) of your bankroll.
+It grows money fastest *if your probabilities are exactly right*. They never
+are, and full Kelly swings wildly, so use **1/4 Kelly** (the default here) and
+never more than 1/2.
+
+**Closing line value (CLV).** The price just before the match starts is the
+market's best estimate. If you regularly bet at better prices than the fair
+closing price, you are probably beating the market, even before profits show.
+Profit needs hundreds of bets to separate skill from luck. CLV shows up much
+sooner.
+
+**Log loss and Brier score.** These score probabilities, not just picks. They
+punish confident wrong calls, which are exactly what cost money. See the top of
+`evaluate.py`.
+
+**Out-of-sample.** You only judge a model on matches it didn't learn from. Here
+that's guaranteed: every prediction is made before that match's result is
+used. Settings are chosen on 2021-2023 and only scored on 2024+.
+
+---
+
+## Measuring edge against real odds
+
+1. **Main tour (free, historical): tennis-data.co.uk.** Go to
+   http://www.tennis-data.co.uk/alldata.php, download the ATP results files
+   for 2024, 2025 and 2026, put them in an `odds/` folder, and run
+   `python market_check.py`. It reports the model's log loss against
+   Pinnacle's margin-free probabilities, and a pretend flat-stake betting test.
+   Expect Pinnacle to win. Use it as your scoreboard: each improvement should
+   shrink the gap.
+2. **Challenger/ITF (the markets you care about): log them yourself.** For
+   each match you price, record the odds at PointsBet, Sportsbet or PlayUp when
+   you look, then again just before the match (closing odds), and the result.
+   `price_match.py --log` writes the first part. You fill in closing odds and
+   the winner in `tracking/paper_bets.csv` (Excel works fine). Log every match
+   you price, not just the ones you'd bet. That's how you measure model vs
+   market without picking favourites.
+3. **The Odds API (the-odds-api.com).** Has a free tier with a monthly request
+   limit and can automate collecting current prices. Check which tennis
+   tournaments and which Australian bookmakers it covers before relying on it.
+   Lower-tier events may be patchy.
+
+Aim for **300+ logged matches** before drawing conclusions about profit, and
+watch CLV well before then.
+
+---
+
+## Keeping data current
+
+The original source (Jeff Sackmann's `tennis_atp` GitHub repository) appeared
+to be offline when this was built. `download_data.py` uses an archive copy that
+ends on **1 June 2026**. Before betting real money, you need recent results.
+Options, from cheapest:
+
+- Check whether Sackmann's repository (github.com/JeffSackmann/tennis_atp) or
+  Tennis Abstract has come back with fresh files.
+- Tennis My Life (stats.tennismylife.org) runs a live-updated ATP match
+  database. Check whether it covers Challengers and ITF, and its terms.
+- A paid tennis data API (there are several; prices and coverage of ITF
+  events vary a lot).
+- Collecting results yourself for the events you bet on.
+
+Building a current results feed is the most valuable next project.
+
+**Licence note.** Sackmann's data is licensed CC BY-NC-SA 4.0, which means
+non-commercial use only. Using it to learn and research is clearly fine.
+Whether personal betting for profit counts as "commercial" is a grey area.
+Read the licence and decide for yourself, or use a paid source for anything you
+bet real money on. Don't upload the data files anywhere public. They're
+excluded from git in this repository.
+
+---
+
+## Where your tennis knowledge can beat a plain Elo model
+
+Elo only knows who beat whom, and on what surface. You know far more. Good
+features to test next, one at a time, measuring each with `evaluate.py` and
+`market_check.py`:
+
+- **Fatigue.** Matches played in the last 7-14 days, a long three-setter the
+  day before, coming through qualifying. (`outputs/predictions.csv` already has
+  "days since last event" for each player to get you started.)
+- **Travel and scheduling.** Continent or time-zone changes, back-to-back weeks
+  in different regions, the end of a long clay swing.
+- **Conditions within a surface.** Altitude (Bogota, Quito), indoor or outdoor,
+  ball type, a known fast or slow court. Elo treats all hard courts as the same.
+- **Motivation and the calendar.** Points to defend, a player chasing a
+  Slam-qualifying ranking cut-off, home wildcards, the last events of the
+  season.
+- **New and returning players.** Juniors turning pro and players coming back
+  from injury start badly rated. Your judgement may beat the model here.
+- **Retirement and injury risk.** Recent retirements or medical timeouts.
+
+The professional way to add these is a small logistic regression on top of the
+Elo probability. That's a good second project once you're comfortable here.
+
+---
+
+## Risks specific to lower-tier tennis
+
+- **Integrity.** ITF M15/M25 and some Challengers are the level of pro sport
+  most often flagged for match-fixing by the International Tennis Integrity
+  Agency. Wild price moves can mean the market knows something you can't
+  model. Be wary of big model-vs-market gaps.
+- **Retirements.** About 3.6% of matches in this data end in a retirement.
+  Bookies settle these differently (some void the bet, others settle after a
+  set is completed). Check each bookie's tennis rules.
+- **Limits.** Australian bookies cap lower-tier tennis stakes low, and often
+  restrict accounts that win consistently. A real edge may only be bettable
+  in small amounts.
+- **In-play.** Australian law doesn't allow online in-play betting with
+  licensed bookies. This model is for pre-match prices.
+- **Noise.** Lower-tier players play fewer tracked matches and change fast
+  (young players improve within months). Ratings are noisier than for top-100
+  players.
+
+Bet only what you're comfortable losing, and paper-trade first. If gambling
+stops being fun, Gambling Help Online (gamblinghelponline.org.au,
+1800 858 858) is free and confidential.
+
+---
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `download_data.py` | Downloads results (archive of Jeff Sackmann's data) |
+| `elo_model.py` | Surface-aware Elo ratings |
+| `evaluate.py` | Honest out-of-sample test and tuning |
+| `market_check.py` | Model vs Pinnacle on ATP tour matches |
+| `betting_math.py` | Implied probability, margin removal, EV, Kelly |
+| `price_match.py` | Price an upcoming match, log it |
+| `tracker.py` | Paper-trading report: profit, CLV, model vs market |
+| `tracking/paper_bets.csv` | Your odds and paper-bet log |
+
+Data: Jeff Sackmann / Tennis Abstract, CC BY-NC-SA 4.0
+(github.com/JeffSackmann/tennis_atp), via the archive at
+github.com/Aneeshers/tennis-sackmann-archive.
