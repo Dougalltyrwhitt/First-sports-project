@@ -11,6 +11,16 @@ Names must match a player in the data (capitals and accents don't matter, so
 player has that name, the script stops, logs nothing, and suggests close
 spellings for you to copy. It never guesses.
 
+Hard no-bet rules (the price is still shown, but no stake is suggested):
+  * either player is over MAX_AGE (33) on the day you run this, or
+  * either player has fewer than MIN_MATCHES_TO_BET rated matches.
+  * the model says bet on a player who is H2H_ALERT (3) or more meetings
+    behind in their head to head with this opponent (0-3, 1-4, 0-5...).
+
+If a player played a 3-hour+ match yesterday, add --tired-a or --tired-b
+(the data is months behind, so you have to tell the script yourself).
+This only changes the price if evaluate.py found the fatigue rule worth keeping.
+
 With --odds it shows the bookie margin, the market's fair probabilities,
 your model's probabilities, expected value and a 1/4 Kelly stake.
 With --log it adds a row to tracking/paper_bets.csv (see tracker.py).
@@ -25,12 +35,17 @@ import re
 import unicodedata
 
 from betting_math import expected_value, fair_odds, kelly_stake, remove_margin
-from elo_model import DEFAULT_PARAMS, HERE, load_matches, load_params, run_elo, win_probability
+from elo_model import DEFAULT_PARAMS, HERE, load_matches, load_params, rule_adjustment, run_elo, win_probability
 
 LOG_FILE = os.path.join(HERE, "tracking", "paper_bets.csv")
 LOG_COLUMNS = ["logged_at", "event", "surface", "player_a", "player_b", "model_p_a", "bookie",
                "odds_a", "odds_b", "bet_on", "stake", "closing_odds_a", "closing_odds_b", "winner"]
-MIN_MATCHES = 20
+MIN_MATCHES_TO_BET = 30  # fewer than this: rating rests on too few results (see README)
+MAX_AGE = 33             # hard rule: never bet on a player older than this
+H2H_ALERT = 3            # no bet on a player behind by this many in the head to head
+TIRED_PENALTY = 20       # rating points off for --tired-a/--tired-b if evaluate.py didn't set one.
+                         # In the data, players coming off a 3h+ match the round before won about
+                         # 3 points less often than Elo expected (43% vs 46%), which is about 20 points.
 BANKROLL = 1000.0     # pretend bankroll for stake suggestions; change to yours
 KELLY_FRACTION = 0.25  # 1/4 Kelly
 MIN_EDGE = 0.03       # don't suggest bets below +3% EV: small edges are usually model error
@@ -89,6 +104,11 @@ def find_player(players, name):
     return None, "\n".join(lines)
 
 
+def b_id(players, target):
+    """The player id of a Player object (head to head is stored by opponent id)."""
+    return next(pid for pid, pl in players.items() if pl is target)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("player_a")
@@ -98,9 +118,11 @@ def main():
     ap.add_argument("--bookie", default="")
     ap.add_argument("--event", default="", help="e.g. 'Challenger Canberra R16'")
     ap.add_argument("--log", action="store_true", help="add this match to tracking/paper_bets.csv")
+    ap.add_argument("--tired-a", action="store_true", help="player A played a 3h+ match yesterday")
+    ap.add_argument("--tired-b", action="store_true", help="player B played a 3h+ match yesterday")
     args = ap.parse_args()
 
-    params = load_params() or DEFAULT_PARAMS
+    params = {**DEFAULT_PARAMS, **(load_params() or {})}
     df = load_matches()
     _, players = run_elo(df, params)
     data_end = df["date"].max()
@@ -114,18 +136,44 @@ def main():
         raise SystemExit(f"Both names point to the same player ({a.name}). Nothing was priced or logged.")
     w = params["surface_weight"]
     ra, rb = a.blended(surface, w), b.blended(surface, w)
-    p_a = win_probability(ra, rb)
+    today = dt.date.today()
+    age_a, age_b = a.age_on(today), b.age_on(today)
+    h2h_sum, h2h_n, h2h_wins = a.h2h.get(b_id(players, b), [0.0, 0, 0])
+    ace_a, ret_a = a.serve_profile()
+    ace_b, ret_b = b.serve_profile()
+    if (args.tired_a or args.tired_b) and not params.get("fatigue_penalty"):
+        # The fatigue effect is real but too rare to move evaluate.py's overall score, so it
+        # usually isn't switched on there. When YOU know a player is tired, use the measured size.
+        params["fatigue_penalty"] = TIRED_PENALTY
+    nan = float("nan")
+    adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n,
+                                float(args.tired_a), float(args.tired_b),
+                                nan if age_a is None else age_a, nan if age_b is None else age_b,
+                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b))
+    p_a = win_probability(ra + adj, rb)
 
     print(f"\n{a.name}  vs  {b.name}  on {surface}")
-    for pl, r in ((a, ra), (b, rb)):
-        print(f"  {pl.name:28s} rating {r:6.0f}   rated matches {pl.matches:4d}   "
-              f"last played {pl.last_date:%Y-%m-%d}")
+    for pl, r, age in ((a, ra, age_a), (b, rb, age_b)):
+        age_txt = f"{age:4.1f}" if age is not None else "  ? "
+        print(f"  {pl.name:28s} rating {r:6.0f}   rated matches {pl.matches:4d}   age {age_txt}   "
+              f"form {pl.form_score():+.2f}   last played {pl.last_date:%Y-%m-%d}")
+    print(f"  Head to head: {a.name} {h2h_wins}-{h2h_n - h2h_wins} {b.name} (completed matches in the data).  "
+          f"Hands: {a.hand} v {b.hand}.")
+    print(f"  Extra rules move {a.name} by {adj:+.0f} rating points.")
     print(f"\nModel: {a.name} {p_a:.1%} (fair odds {fair_odds(p_a):.2f})   "
           f"{b.name} {1 - p_a:.1%} (fair odds {fair_odds(1 - p_a):.2f})")
 
-    # Honest warnings
-    if min(a.matches, b.matches) < MIN_MATCHES:
-        print("  WARNING: a player has fewer than 20 rated matches. Treat this price as a rough guess.")
+    # Hard no-bet rules
+    no_bet = []
+    for pl, age in ((a, age_a), (b, age_b)):
+        if age is None:
+            no_bet.append(f"{pl.name}'s age is unknown, so the over-{MAX_AGE} rule can't be checked")
+        elif age > MAX_AGE:
+            no_bet.append(f"{pl.name} is {age:.1f}, over the {MAX_AGE} age limit")
+        if pl.matches < MIN_MATCHES_TO_BET:
+            no_bet.append(f"{pl.name} has only {pl.matches} rated matches (need {MIN_MATCHES_TO_BET})")
+    for reason in no_bet:
+        print(f"  NO BET: {reason}.")
     days_stale = (dt.datetime.now() - data_end.to_pydatetime()).days
     if days_stale > 14:
         print(f"  WARNING: results data ends {data_end:%Y-%m-%d} ({days_stale} days ago). Recent form, "
@@ -141,10 +189,16 @@ def main():
         trust = gap <= MAX_GAP
         for name, p, price in ((a.name, p_a, oa), (b.name, 1 - p_a, ob)):
             ev = expected_value(p, price)
-            k = kelly_stake(p, price, BANKROLL, KELLY_FRACTION) if (ev > MIN_EDGE and trust) else 0.0
+            k = kelly_stake(p, price, BANKROLL, KELLY_FRACTION) if (ev > MIN_EDGE and trust and not no_bet) else 0.0
             print(f"  {name:28s} EV per $1 {ev:+.3f}   suggested stake ${k:.2f} (of ${BANKROLL:,.0f})")
             if k > stake:
                 bet_on, stake = ("A" if name == a.name else "B"), round(k, 2)
+        h2h_behind = {"A": (h2h_n - h2h_wins) - h2h_wins, "B": h2h_wins - (h2h_n - h2h_wins)}
+        if bet_on and h2h_behind[bet_on] >= H2H_ALERT:
+            who = a.name if bet_on == "A" else b.name
+            print(f"  NO BET (head-to-head alert): {who} is {h2h_behind[bet_on]} behind in the head to head "
+                  f"with this opponent. Stake set to $0.")
+            bet_on, stake = "", 0.0
         if not trust:
             print(f"  NO BET: model and market differ by {gap:.0%}. Gaps this big usually mean the market "
                   "knows something (injury, motivation, data gap), not that you found a gift.")

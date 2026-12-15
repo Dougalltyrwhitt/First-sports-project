@@ -24,6 +24,15 @@ The model is compared with a BASELINE that only uses ATP rankings
 ("higher ranked player is more likely to win", fitted on the tuning years).
 Beating rankings is the minimum. Beating the BOOKIE is the real test, and
 that's market_check.py.
+
+Testing the extra rules (form, head to head, fatigue, age, lefty, serve v return)
+---------------------------------------------------------------------------------
+Each rule is tested ON ITS OWN against plain Elo:
+  1. its strength is picked on 2021-2023 (the tuning years),
+  2. then it's scored on 2024 onwards, which it never saw.
+A rule is kept only if it lowers 2024+ log loss by more than twice the
+"noise" (the amount the gain could wobble by luck alone). Kept rules are
+saved in best_params.json, so price_match.py and market_check.py use them.
 """
 
 import json
@@ -32,12 +41,26 @@ import os
 import numpy as np
 import pandas as pd
 
-from elo_model import OUTPUT_DIR, load_matches, run_elo
+from elo_model import OUTPUT_DIR, apply_rules, load_matches, run_elo
 
 TUNE_START, TEST_START = "2021-01-01", "2024-01-01"
 MIN_MATCHES = 20
 K_GRID = [150, 200, 250, 300, 400]
 SURFACE_GRID = [0.0, 0.25, 0.5, 0.75, 1.0]
+# Strengths to try for each extra rule (Elo points). 0 = off. Negative values are
+# included so the data can say "the opposite is true" (e.g. hot streaks cool off).
+RULES = [
+    ("Form (last 10 matches)", "form_weight", [-100, -50, -25, 0, 25, 50, 100, 150, 200], {}),
+    ("Head to head", "h2h_weight", [-100, -50, 0, 25, 50, 100, 150, 200], {}),
+    ("Fatigue: 3h+ match the round before (ATP/Challenger only)", "fatigue_penalty",
+     [0, 10, 20, 30, 40, 60, 80], {"fatigue_games_proxy": False}),
+    ("Fatigue: same, plus 34+ game three-setters at ITF", "fatigue_penalty",
+     [0, 10, 20, 30, 40, 60, 80], {"fatigue_games_proxy": True}),
+    ("Age (points per year older than opponent)", "age_weight", [0, 1, 2, 3, 4, 5, 6], {}),
+    ("Lefty v righty (points for the lefty)", "lefty_weight", [-30, -20, -10, -5, 0, 5, 10, 20, 30], {}),
+    ("Big server v poor returner (ATP/Challenger stats)", "serve_matchup_weight",
+     [-20, -10, -5, 0, 5, 10, 20, 40], {}),
+]
 
 
 def log_loss(p_winner):
@@ -56,6 +79,38 @@ def scored(preds, start, end=None):
     if end is not None:
         m &= preds["date"] < end
     return m
+
+
+def per_match_loss(p):
+    return -np.log(np.clip(p, 1e-12, 1))
+
+
+def test_rules(preds, base, tune_mask, test_mask):
+    """Try each extra rule on its own; return the settings of the ones that earn their place."""
+    base_test = per_match_loss(preds.loc[test_mask, "p_elo"])
+    years = preds.loc[test_mask, "date"].dt.year
+    print(f"\nExtra rules, each on its own (plain Elo test log loss {base_test.mean():.4f}):")
+    print(f"  {'rule':58s}{'best strength':>14s}{'test change':>13s}{'noise':>8s}  {'each test year':16s} verdict")
+    kept = {}
+    for label, key, grid, extra in RULES:
+        best_v = min(grid, key=lambda v: log_loss(apply_rules(preds[tune_mask], {**base, **extra, key: v})))
+        trial = {**base, **extra, key: best_v}
+        diff = per_match_loss(apply_rules(preds[test_mask], trial)) - base_test
+        change, noise = diff.mean(), diff.std() / np.sqrt(len(diff))
+        by_year = " ".join("+" if d > 0 else "-" if d < 0 else "=" for d in diff.groupby(years).mean())
+        keep = best_v != 0 and change < -2 * noise
+        verdict = "KEEP" if keep else ("off (tuning chose 0)" if best_v == 0 else "drop (gain is within noise)")
+        print(f"  {label:58s}{best_v:>14}{change:>+13.5f}{noise:>8.5f}  {by_year:16s} {verdict}")
+        if keep and (key not in kept or change < kept[key][1]):
+            kept[key] = ({key: best_v, **extra}, change)
+    chosen = {}
+    for settings, _ in kept.values():
+        chosen.update(settings)
+    if chosen:
+        combo = per_match_loss(apply_rules(preds[test_mask], {**base, **chosen})).mean()
+        print(f"  All kept rules together: test log loss {combo:.4f} ({combo - base_test.mean():+.4f})")
+    print("  ('test change' below 0 = better. 'each test year': - means better that year, + worse.)")
+    return chosen
 
 
 def ranking_baseline(df, tune_mask, test_mask):
@@ -90,10 +145,13 @@ def main():
     preds, _ = run_elo(df, best)
     tune_mask = scored(preds, TUNE_START, TEST_START)
     test_mask = scored(preds, TEST_START)
+    best.update(test_rules(preds, best, tune_mask, test_mask))
+    preds["p_winner"] = apply_rules(preds, best)
+    print(f"Final settings: {best}")
     test = preds[test_mask].copy()
     test["p_rank"] = ranking_baseline(preds, tune_mask, test_mask)
 
-    print(f"\nTEST results, {TEST_START[:4]} onwards ({len(test):,} matches):")
+    print(f"\nTEST results with final settings, {TEST_START[:4]} onwards ({len(test):,} matches):")
     print(f"  {'level':14s}{'matches':>9s}{'Elo logloss':>13s}{'rank logloss':>14s}{'Elo Brier':>11s}{'Elo picks right':>17s}")
     groups = [("ALL", test)] + list(test.groupby("level"))
     for name, g in groups:
