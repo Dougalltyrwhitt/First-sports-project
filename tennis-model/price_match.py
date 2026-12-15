@@ -14,6 +14,8 @@ spellings for you to copy. It never guesses.
 Hard no-bet rules (the price is still shown, but no stake is suggested):
   * either player is over MAX_AGE (33) on the day you run this, or
   * either player has fewer than MIN_MATCHES_TO_BET rated matches.
+  * the model says bet on a player who is H2H_ALERT (3) or more meetings
+    behind in their head to head with this opponent (0-3, 1-4, 0-5...).
 
 If a player played a 3-hour+ match yesterday, add --tired-a or --tired-b
 (the data is months behind, so you have to tell the script yourself).
@@ -40,6 +42,7 @@ LOG_COLUMNS = ["logged_at", "event", "surface", "player_a", "player_b", "model_p
                "odds_a", "odds_b", "bet_on", "stake", "closing_odds_a", "closing_odds_b", "winner"]
 MIN_MATCHES_TO_BET = 30  # fewer than this: rating rests on too few results (see README)
 MAX_AGE = 33             # hard rule: never bet on a player older than this
+H2H_ALERT = 3            # no bet on a player behind by this many in the head to head
 TIRED_PENALTY = 20       # rating points off for --tired-a/--tired-b if evaluate.py didn't set one.
                          # In the data, players coming off a 3h+ match the round before won about
                          # 3 points less often than Elo expected (43% vs 46%), which is about 20 points.
@@ -135,7 +138,9 @@ def main():
     ra, rb = a.blended(surface, w), b.blended(surface, w)
     today = dt.date.today()
     age_a, age_b = a.age_on(today), b.age_on(today)
-    h2h_sum, h2h_n = a.h2h.get(b_id(players, b), [0.0, 0])
+    h2h_sum, h2h_n, h2h_wins = a.h2h.get(b_id(players, b), [0.0, 0, 0])
+    ace_a, ret_a = a.serve_profile()
+    ace_b, ret_b = b.serve_profile()
     if (args.tired_a or args.tired_b) and not params.get("fatigue_penalty"):
         # The fatigue effect is real but too rare to move evaluate.py's overall score, so it
         # usually isn't switched on there. When YOU know a player is tired, use the measured size.
@@ -143,7 +148,8 @@ def main():
     nan = float("nan")
     adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n,
                                 float(args.tired_a), float(args.tired_b),
-                                nan if age_a is None else age_a, nan if age_b is None else age_b))
+                                nan if age_a is None else age_a, nan if age_b is None else age_b,
+                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b))
     p_a = win_probability(ra + adj, rb)
 
     print(f"\n{a.name}  vs  {b.name}  on {surface}")
@@ -151,7 +157,9 @@ def main():
         age_txt = f"{age:4.1f}" if age is not None else "  ? "
         print(f"  {pl.name:28s} rating {r:6.0f}   rated matches {pl.matches:4d}   age {age_txt}   "
               f"form {pl.form_score():+.2f}   last played {pl.last_date:%Y-%m-%d}")
-    print(f"  Head to head (rated meetings): {h2h_n}.  Extra rules move {a.name} by {adj:+.0f} rating points.")
+    print(f"  Head to head: {a.name} {h2h_wins}-{h2h_n - h2h_wins} {b.name} (completed matches in the data).  "
+          f"Hands: {a.hand} v {b.hand}.")
+    print(f"  Extra rules move {a.name} by {adj:+.0f} rating points.")
     print(f"\nModel: {a.name} {p_a:.1%} (fair odds {fair_odds(p_a):.2f})   "
           f"{b.name} {1 - p_a:.1%} (fair odds {fair_odds(1 - p_a):.2f})")
 
@@ -185,6 +193,12 @@ def main():
             print(f"  {name:28s} EV per $1 {ev:+.3f}   suggested stake ${k:.2f} (of ${BANKROLL:,.0f})")
             if k > stake:
                 bet_on, stake = ("A" if name == a.name else "B"), round(k, 2)
+        h2h_behind = {"A": (h2h_n - h2h_wins) - h2h_wins, "B": h2h_wins - (h2h_n - h2h_wins)}
+        if bet_on and h2h_behind[bet_on] >= H2H_ALERT:
+            who = a.name if bet_on == "A" else b.name
+            print(f"  NO BET (head-to-head alert): {who} is {h2h_behind[bet_on]} behind in the head to head "
+                  f"with this opponent. Stake set to $0.")
+            bet_on, stake = "", 0.0
         if not trust:
             print(f"  NO BET: model and market differ by {gap:.0%}. Gaps this big usually mean the market "
                   "knows something (injury, motivation, data gap), not that you found a gift.")

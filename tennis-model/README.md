@@ -70,6 +70,8 @@ every time you run it.
 | Form: last 10 matches vs what Elo expected | -0.0001 | Dropped: within noise |
 | Head to head vs what Elo expected | 0 (tuning picked "off") | Dropped |
 | Fatigue: 3h+ match the round before, same event | about 0 | Not on by default (see below) |
+| Lefty v righty | 0 (tuning picked "off") | Dropped: lefties win exactly as often as Elo expects |
+| Big server v poor returner | -0.0001 (better every test year) | Not on: promising but only just at the noise line |
 
 With the age rule the overall test log loss is **0.5953** (was 0.5970).
 
@@ -89,6 +91,16 @@ What this means in tennis terms:
   start date), so "the round before in the same best-of-3 event" stands in for
   "yesterday", and match length is only recorded at ATP tour and Challenger
   level.
+- **Lefty v righty does nothing.** Across 25,000 lefty-v-righty matches the
+  lefty won 50.0% when Elo expected 50.1%. Even on grass the gap is tiny. If
+  being a lefty helps, it already shows up in that player's results and Elo.
+- **Big server v poor returner is a maybe.** Uses each player's ace rate and
+  return points won over their last 30 matches with stats (columns `w_ace`,
+  `w_svpt`, `w_1stWon`, `w_2ndWon` and the `l_` versions). Those stats exist
+  for ATP tour and Challenger matches, but only about 1 in 4 ITF matches. The
+  player with the "big serve v poor return" edge won about 1 point more often
+  than Elo expected, in both tuning and test years, but that's only just above
+  luck. Worth re-testing as more data arrives.
 
 ### Hard no-bet rules in price_match.py
 
@@ -101,6 +113,11 @@ What this means in tennis terms:
   50 matches it's slightly over-confident, and with few results the market
   usually knows more (junior record, injuries). 30 is a middle ground. Change
   `MIN_MATCHES_TO_BET` in `price_match.py` if you want it stricter.
+- **Head-to-head alert:** the model wants to back a player who is 3 or more
+  behind in the head to head with this opponent (0-3, 1-4, 2-5...). The data
+  doesn't back this one up: favourites with a bad head to head won *more* than
+  expected in 2021-2023 and *less* in 2024-2026, from only about 165 matches
+  each time. It's a caution filter that costs you very few bets, not a proven edge.
 
 "Beats rankings" is the minimum bar. "Beats the bookie" is the real one, and it
 is still unmeasured for Challenger/ITF.
