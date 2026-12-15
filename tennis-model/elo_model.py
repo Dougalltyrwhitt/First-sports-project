@@ -41,12 +41,58 @@ skipped for rating updates too, because "retired injured at 2-1 in the
 first set" doesn't tell us who's better. (Bookies have different rules for
 retirements, so check yours: see README.)
 
+Extra rules (all switchable, all OFF by default)
+------------------------------------------------
+These nudge the PREDICTION only. They never change the ratings themselves, so
+switching one on or off can't break anything else. Each is a number of Elo
+points; 0 means "off". evaluate.py tests whether each one earns its place.
+
+  form_weight      FORM. For each of a player's last 10 matches we note how
+                   much better or worse they did than the model expected
+                   (won a match we gave them 30% for: +0.7; lost one we gave
+                   them 80% for: -0.8). The average of those "surprises" is
+                   their form. Rating nudge = form_weight x (form A - form B).
+                   Note: Elo already rewards recent wins, so this only helps if
+                   hot/cold streaks carry on MORE than Elo expects.
+  h2h_weight       HEAD TO HEAD. The same "surprise" idea, but only for past
+                   meetings of these two players: does A keep beating B more
+                   than their ratings say? Rating nudge =
+                   h2h_weight x (sum of A's surprises vs B) / (meetings + 2).
+                   The "+ 2" stops one or two meetings counting for much.
+  fatigue_penalty  TIRED FROM YESTERDAY. Points taken off a player whose
+                   previous match was the round before in the SAME tournament
+                   (best-of-3 events, where rounds are almost always on
+                   consecutive days) and lasted 3 hours or more.
+                   The data has no match dates, only the tournament's start
+                   date, so "the round before in the same event" is our best
+                   stand-in for "yesterday". Match length ("minutes") is only
+                   recorded for ATP tour and Challenger matches, not ITF.
+  fatigue_games_proxy  If True, when minutes are missing (ITF), a three-setter
+                   with 34+ games counts as a "3-hour match". This is a rough
+                   guess: only about 1 in 4 such matches really hit 3 hours.
+  age_weight       AGE. Points taken off per year older than the opponent.
+                   Elo is slow to notice that young players are still
+                   improving and older players are fading: in this data
+                   teenagers win about 3 points more often than Elo expects
+                   and over-35s about 5 points less.
+  lefty_weight     LEFTY v RIGHTY. Points for a left-hander facing a
+                   right-hander (from the "hand" column, known at every level).
+  serve_matchup_weight  BIG SERVER v POOR RETURNER. Uses each player's last 30
+                   matches with stats (ATP tour and Challenger; ITF mostly has
+                   none). Bonus = how far A's ace rate is above average x how
+                   far B's return points won is below average (both only
+                   counted when "above"/"below"), minus the same the other
+                   way round. Elo already knows who is better overall; this
+                   asks whether this particular style clash adds anything.
+
 Honesty rule: every prediction is made BEFORE the match result is used, so
 each one is a genuine out-of-sample forecast, the same as when you bet.
 """
 
 import glob
 import os
+import re
+from collections import deque
 
 import numpy as np
 import pandas as pd
@@ -59,7 +105,25 @@ START_RATING = 1500.0
 DEFAULT_PARAMS = {
     "k_scale": 250.0,       # overall size of K (FiveThirtyEight used 250)
     "surface_weight": 0.5,  # 0 = ignore surface, 1 = surface rating only
+    # Extra rules: 0 / False = off. See the top of this file.
+    "form_weight": 0.0,
+    "h2h_weight": 0.0,
+    "fatigue_penalty": 0.0,
+    "fatigue_games_proxy": False,
+    "age_weight": 0.0,
+    "lefty_weight": 0.0,
+    "serve_matchup_weight": 0.0,
 }
+FORM_WINDOW = 10        # "form" = the last 10 matches
+H2H_SHRINK = 2          # head-to-head is divided by (meetings + 2)
+LONG_MATCH_MINUTES = 180
+PROXY_MIN_GAMES = 34
+AGE_MIN, AGE_MAX = 18, 38  # ages outside this range count as 18 or 38
+SERVE_WINDOW = 30          # serve/return stats: a player's last 30 matches that have stats
+SERVE_MIN_MATCHES = 10     # ...and at least 10 of them, or the matchup rule stays silent
+# Spread of players' 30-match averages, measured on 2015-2020 only (so the test years can't leak in).
+ACE_AVG, ACE_SD = 0.063, 0.033       # aces per serve point
+RET_AVG, RET_SD = 0.382, 0.028       # share of return points won
 
 LEVEL_NAMES = {"G": "Grand Slam", "M": "Masters", "A": "ATP tour", "F": "Tour finals",
                "D": "Davis Cup", "O": "Olympics", "C": "Challenger",
@@ -80,11 +144,12 @@ def load_matches(data_dir=DATA_DIR):
         raise SystemExit(f"No data in {data_dir}. Run download_data.py first.")
     cols = ["tourney_id", "tourney_name", "surface", "tourney_level", "tourney_date", "match_num",
             "round", "best_of", "score", "winner_id", "winner_name", "loser_id", "loser_name",
-            "winner_rank", "loser_rank"]
+            "winner_rank", "loser_rank", "minutes", "winner_age", "loser_age", "winner_hand", "loser_hand",
+            "w_ace", "w_svpt", "w_1stWon", "w_2ndWon", "l_ace", "l_svpt", "l_1stWon", "l_2ndWon"]
     df = pd.concat([pd.read_csv(f, usecols=cols, low_memory=False) for f in files], ignore_index=True)
 
     df = df.dropna(subset=["winner_id", "loser_id", "surface"])
-    df["score"] = df["score"].astype(str)
+    df["score"] = df["score"].fillna("").astype(str)
     df = df[~df["score"].str.contains("W/O|DEF|unfinished", case=False)]  # never played
     df["retired"] = df["score"].str.contains("RET", case=False)
     # Tidy surface names ("clay" -> "Clay"); carpet is rare and plays like fast indoor hard.
@@ -92,6 +157,12 @@ def load_matches(data_dir=DATA_DIR):
     df["level"] = df["tourney_level"].astype(str).map(LEVEL_NAMES).fillna("Other")
     df["date"] = pd.to_datetime(df["tourney_date"].astype(int).astype(str), format="%Y%m%d")
     df["round_order"] = df["round"].map(ROUND_ORDER).fillna(4)
+    # Was this a long match? "long" uses the real length (3h+); "long_proxy" also
+    # counts three-setters with 34+ games when the length wasn't recorded (ITF).
+    games = df["score"].map(lambda sc: sum(int(x) + int(y) for x, y in re.findall(r"(\d+)-(\d+)", sc)))
+    sets = df["score"].str.count(r"\d+-\d+")
+    df["long"] = df["minutes"] >= LONG_MATCH_MINUTES
+    df["long_proxy"] = df["long"] | (df["minutes"].isna() & (sets >= 3) & (games >= PROXY_MIN_GAMES))
 
     # All matches in a tournament share its start date, so sort by round too.
     df = df.sort_values(["date", "tourney_id", "round_order", "match_num"]).reset_index(drop=True)
@@ -108,9 +179,74 @@ class Player:
         self.matches = 0
         self.surface_matches = {}  # surface -> number of matches
         self.last_date = None
+        self.form = deque(maxlen=FORM_WINDOW)  # recent "surprises" (actual - expected)
+        self.h2h = {}              # opponent id -> [sum of surprises vs them, meetings, wins]
+        self.serve = deque(maxlen=SERVE_WINDOW)  # (aces, serve points, return points, return points won)
+        self.last_match = None     # (tourney_id, was it long?, was it long by proxy?)
+        self.age_seen = None       # (date, age on that date): used to work out age today
+        self.hand = "U"            # L, R or U (unknown)
+
+    def serve_profile(self):
+        """(ace rate, share of return points won) over recent matches with stats, or NaNs."""
+        if len(self.serve) < SERVE_MIN_MATCHES:
+            return np.nan, np.nan
+        aces, svpt, rpt, rwon = (sum(x) for x in zip(*self.serve))
+        return aces / svpt, rwon / rpt
+
+    def form_score(self):
+        return sum(self.form) / len(self.form) if self.form else 0.0
+
+    def age_on(self, when):
+        if self.age_seen is None:
+            return None
+        date, age = self.age_seen
+        return age + (pd.Timestamp(when) - date).days / 365.25
 
     def blended(self, surface, weight):
         return weight * self.surface.get(surface, START_RATING) + (1 - weight) * self.overall
+
+
+def serve_clash(ace_a, ret_b):
+    """How much A is a big server facing a poor returner (0 if not, or stats unknown)."""
+    big = np.maximum(0, (np.asarray(ace_a, float) - ACE_AVG) / ACE_SD)
+    poor = np.maximum(0, (RET_AVG - np.asarray(ret_b, float)) / RET_SD)
+    return np.nan_to_num(big * poor)
+
+
+def rule_adjustment(p, form_a, form_b, h2h_sum, h2h_n, tired_a, tired_b, age_a, age_b,
+                    hand_a="U", hand_b="U", ace_a=np.nan, ret_a=np.nan, ace_b=np.nan, ret_b=np.nan):
+    """Extra Elo points for player A from the switchable rules (0 if all are off)."""
+    age_gap = np.nan_to_num(np.clip(age_a, AGE_MIN, AGE_MAX) - np.clip(age_b, AGE_MIN, AGE_MAX))  # unknown age -> 0
+    hand_a, hand_b = np.asarray(hand_a), np.asarray(hand_b)
+    lefty = ((hand_a == "L") & (hand_b == "R")).astype(float) - ((hand_a == "R") & (hand_b == "L"))
+    return (p.get("lefty_weight", 0.0) * lefty
+            + p.get("serve_matchup_weight", 0.0) * (serve_clash(ace_a, ret_b) - serve_clash(ace_b, ret_a))
+            + p.get("form_weight", 0.0) * (form_a - form_b)
+            - p.get("age_weight", 0.0) * age_gap
+            + p.get("h2h_weight", 0.0) * h2h_sum / (h2h_n + H2H_SHRINK)
+            - p.get("fatigue_penalty", 0.0) * (tired_a - tired_b))
+
+
+def apply_rules(preds, params):
+    """Re-score a predictions table with different rule settings, without re-running Elo.
+    (Possible because the rules only nudge predictions; they never change ratings.)"""
+    proxy = params.get("fatigue_games_proxy", False)
+    tw = preds["winner_tired_proxy" if proxy else "winner_tired"].astype(float)
+    tl = preds["loser_tired_proxy" if proxy else "loser_tired"].astype(float)
+    adj = rule_adjustment(params, preds["winner_form"], preds["loser_form"],
+                          preds["h2h_surprise"], preds["h2h_meetings"], tw, tl,
+                          preds["winner_age"], preds["loser_age"], preds["winner_hand"], preds["loser_hand"],
+                          preds["winner_ace_rate"], preds["winner_return_won"],
+                          preds["loser_ace_rate"], preds["loser_return_won"])
+    return 1.0 / (1.0 + 10 ** (-(preds["elo_gap"] + adj) / 400.0))
+
+
+def is_tired(player, tourney_id, best_of, proxy):
+    """Previous match was the round before in this same best-of-3 event, and it was long."""
+    lm = player.last_match
+    if lm is None or lm[0] != tourney_id or best_of != 3:
+        return False
+    return lm[2] if proxy else lm[1]
 
 
 def k_factor(k_scale, matches_played):
@@ -134,18 +270,37 @@ def run_elo(df, params=None):
         players[pid].name = name  # keep the latest spelling
         return players[pid]
 
-    p_winner, n_winner, n_loser, rest_w, rest_l = [], [], [], [], []
+    cols = {c: [] for c in ("elo_gap", "winner_matches_before", "loser_matches_before",
+                            "winner_days_since_last_event", "loser_days_since_last_event",
+                            "winner_form", "loser_form", "h2h_surprise", "h2h_meetings",
+                            "winner_tired", "loser_tired", "winner_tired_proxy", "loser_tired_proxy",
+                            "h2h_wins", "winner_ace_rate", "winner_return_won",
+                            "loser_ace_rate", "loser_return_won")}
     for m in df.itertuples(index=False):
         a, b = get(m.winner_id, m.winner_name), get(m.loser_id, m.loser_name)
         s = m.surface
 
         # (1) PREDICT using ratings from before this match.
-        p_winner.append(win_probability(a.blended(s, w), b.blended(s, w)))
-        n_winner.append(a.matches)
-        n_loser.append(b.matches)
+        p_base = win_probability(a.blended(s, w), b.blended(s, w))
+        h2h = a.h2h.get(m.loser_id, [0.0, 0, 0])
+        cols["elo_gap"].append(a.blended(s, w) - b.blended(s, w))
+        cols["winner_matches_before"].append(a.matches)
+        cols["loser_matches_before"].append(b.matches)
         # Days since each player's previous tournament (a simple fatigue/rust feature to explore).
-        rest_w.append((m.date - a.last_date).days if a.last_date is not None else np.nan)
-        rest_l.append((m.date - b.last_date).days if b.last_date is not None else np.nan)
+        cols["winner_days_since_last_event"].append((m.date - a.last_date).days if a.last_date is not None else np.nan)
+        cols["loser_days_since_last_event"].append((m.date - b.last_date).days if b.last_date is not None else np.nan)
+        cols["winner_form"].append(a.form_score())
+        cols["loser_form"].append(b.form_score())
+        cols["h2h_surprise"].append(h2h[0])
+        cols["h2h_meetings"].append(h2h[1])
+        cols["h2h_wins"].append(h2h[2])
+        for who, pl in (("winner", a), ("loser", b)):
+            ace, ret = pl.serve_profile()
+            cols[f"{who}_ace_rate"].append(ace)
+            cols[f"{who}_return_won"].append(ret)
+        for who, pl in (("winner", a), ("loser", b)):
+            cols[f"{who}_tired"].append(is_tired(pl, m.tourney_id, m.best_of, proxy=False))
+            cols[f"{who}_tired_proxy"].append(is_tired(pl, m.tourney_id, m.best_of, proxy=True))
 
         # (2) UPDATE (skipped for retirements).
         if not m.retired:
@@ -163,15 +318,36 @@ def run_elo(df, params=None):
             for pl in (a, b):
                 pl.matches += 1
                 pl.surface_matches[s] = pl.surface_matches.get(s, 0) + 1
-        for pl in (a, b):
+            # Form and head-to-head remember how surprising this result was.
+            surprise = 1 - p_base
+            a.form.append(surprise)
+            b.form.append(-surprise)
+            a.h2h.setdefault(m.loser_id, [0.0, 0, 0])
+            b.h2h.setdefault(m.winner_id, [0.0, 0, 0])
+            a.h2h[m.loser_id][2] += 1
+            a.h2h[m.loser_id][0] += surprise
+            b.h2h[m.winner_id][0] -= surprise
+            a.h2h[m.loser_id][1] += 1
+            b.h2h[m.winner_id][1] += 1
+        # Serve/return stats from this match go into each player's recent profile.
+        if m.w_svpt > 20 and m.l_svpt > 20 and m.w_ace == m.w_ace and m.l_ace == m.l_ace:  # stats present
+            w_won, l_won = m.w_1stWon + m.w_2ndWon, m.l_1stWon + m.l_2ndWon
+            a.serve.append((m.w_ace, m.w_svpt, m.l_svpt, m.l_svpt - l_won))
+            b.serve.append((m.l_ace, m.l_svpt, m.w_svpt, m.w_svpt - w_won))
+        for pl, hand in ((a, m.winner_hand), (b, m.loser_hand)):
+            if hand in ("L", "R"):
+                pl.hand = hand
+        for pl, age in ((a, m.winner_age), (b, m.loser_age)):
             pl.last_date = m.date
+            pl.last_match = (m.tourney_id, bool(m.long), bool(m.long_proxy))
+            if age == age:  # not missing
+                pl.age_seen = (m.date, float(age))
 
     preds = df.copy()
-    preds["p_winner"] = p_winner
-    preds["winner_matches_before"] = n_winner
-    preds["loser_matches_before"] = n_loser
-    preds["winner_days_since_last_event"] = rest_w
-    preds["loser_days_since_last_event"] = rest_l
+    for c, v in cols.items():
+        preds[c] = v
+    preds["p_elo"] = 1.0 / (1.0 + 10 ** (-preds["elo_gap"] / 400.0))  # plain Elo, no extra rules
+    preds["p_winner"] = apply_rules(preds, p)                         # with any rules switched on
     return preds, players
 
 
