@@ -18,10 +18,11 @@ are the lesson.
   falls short of sharp closing prices on the main tour. The question is how
   close it gets at Challenger/ITF level, where markets are softer, and the
   only way to find out is to log real odds (step 6).
-- **The free results data stops on 1 June 2026.** The model can't see
-  anything since then: form, injuries, new players. See
-  [Keeping data current](#keeping-data-current). Until that's fixed, use it to
-  learn and to paper-trade, not to bet real money.
+- **ITF M15/M25 results stop on 1 June 2026.** `update_results.py` now keeps
+  ATP tour, tour qualifying and Challenger results current every day for
+  free, but no free source has ITF results. Players who only play ITF events
+  keep their June rating, and `price_match.py` warns you when a player's
+  newest result is old. See [Keeping data current](#keeping-data-current).
 - **Free historical Challenger/ITF odds basically don't exist.** The free
   odds files (tennis-data.co.uk) cover the ATP tour only. For lower tiers you
   build your own odds history by logging prices.
@@ -136,7 +137,8 @@ is still unmeasured for Challenger/ITF.
 
 | Step | Command | What it does |
 |------|---------|--------------|
-| 1 | `python download_data.py` | Downloads results 2015-2026 into `data/` (about 50 MB) |
+| 1 | `python download_data.py` | Downloads results 2015 to June 2026 into `data/` (about 50 MB) |
+| 1b | `python update_results.py` | Adds every ATP tour, qualifying and Challenger result since June 2026 and rebuilds the ratings. `price_match.py` also does this by itself when the last update is 12+ hours old |
 | 2 | `python evaluate.py` | Tunes and tests the model (takes about 2 minutes). Saves the best settings |
 | 3 | `python elo_model.py` | Saves current ratings to `outputs/ratings.csv` and prints the top players |
 | 4 | `python market_check.py` | Compares the model with Pinnacle on ATP tour matches (needs odds files, see below) |
@@ -220,23 +222,58 @@ watch CLV well before then.
 
 ## Keeping data current
 
-The original source (Jeff Sackmann's `tennis_atp` GitHub repository) appeared
-to be offline when this was built. `download_data.py` uses an archive copy that
-ends on **1 June 2026**. Before betting real money, you need recent results.
-Options, from cheapest:
+Jeff Sackmann's `tennis_atp` repository is gone (it returns "not found", and
+other projects have reported the same). `download_data.py` uses an archive
+copy that ends on **1 June 2026**. `update_results.py` fills the gap.
 
-- Check whether Sackmann's repository (github.com/JeffSackmann/tennis_atp) or
-  Tennis Abstract has come back with fresh files.
-- Tennis My Life (stats.tennismylife.org) runs a live-updated ATP match
-  database. Check whether it covers Challengers and ITF, and its terms.
-- A paid tennis data API (there are several; prices and coverage of ITF
-  events vary a lot).
-- Collecting results yourself for the events you bet on.
+**Where new results come from.** TennisMyLife
+(stats.tennismylife.org/tennis-match-database) keeps a free copy of every ATP
+tour, tour qualifying and Challenger match in nearly the same layout as
+Sackmann's files, updated daily (often during tournaments). `update_results.py`:
 
-Building a current results feed is the most valuable next project.
+1. downloads this year's files and the "ongoing tournaments" files,
+2. matches each player to the same player in Sackmann's data by name,
+   checking country and birth year (TennisMyLife uses ATP ids, Sackmann his
+   own numbers). Players it can't match get a new id and start at 1500,
+3. skips matches Sackmann already has, and saves the rest as
+   `data/atp_matches_tml_new.csv`, which every script reads automatically.
+
+Tested by pretending Sackmann's data ended on 1 June 2025 and filling the rest
+of 2025 from TennisMyLife's tour file: 99.3% of the real matches came back
+with the right two players, and 325 of 328 players matched (the 3 misses were
+Davis Cup players with no earlier matches). Check the "Treated as new" names it
+prints: if you recognise an established player, his name is spelled
+differently in the two sources. Fix it by putting his Sackmann id in the
+`model_id` column of `data/tml_id_map.csv`.
+
+**It runs by itself.** `price_match.py` runs the update before pricing if the
+last one is more than 12 hours old (it carries on with the saved results if
+the site can't be reached; `--no-update` skips it). Elo is recalculated from
+all the results every time you price a match, so new matches count straight
+away. You don't need to schedule anything. If you'd still like your Mac to
+update every morning, run `crontab -e` in Terminal and add one line (change
+the folder to yours):
+
+```
+0 7 * * * cd ~/Downloads/tennis-model && /usr/bin/env python3 update_results.py >> update.log 2>&1
+```
+
+**The gap that's left: ITF M15/M25.** No free source has ITF results after
+June 2026. Options, from cheapest:
+
+- Paid tennis APIs that list ITF coverage, such as api-tennis.com,
+  Goalserve, and the Matchstat API. Prices and how complete their ITF data is
+  vary a lot; most have a free trial worth checking against a week of ITF
+  draws before you pay.
+- Enter ITF results yourself for the events you bet on.
+- Accept the gap: use ITF prices only for players who also play Challengers,
+  and heed the "out of date" warning in `price_match.py`.
 
 **Licence note.** Sackmann's data is licensed CC BY-NC-SA 4.0, which means
-non-commercial use only. Using it to learn and research is clearly fine.
+non-commercial use only. TennisMyLife's terms are similar: personal,
+educational and non-commercial research use only, no redistributing their
+files, and written permission needed for commercial use (for example selling
+tips or publishing the model's prices on a site with ads). Using it to learn and research is clearly fine.
 Whether personal betting for profit counts as "commercial" is a grey area.
 Read the licence and decide for yourself, or use a paid source for anything you
 bet real money on. Don't upload the data files anywhere public. They're
@@ -298,6 +335,7 @@ stops being fun, Gambling Help Online (gamblinghelponline.org.au,
 | File | Purpose |
 |------|---------|
 | `download_data.py` | Downloads results (archive of Jeff Sackmann's data) |
+| `update_results.py` | Adds ATP tour, qualifying and Challenger results since June 2026 (TennisMyLife) |
 | `elo_model.py` | Surface-aware Elo ratings |
 | `evaluate.py` | Honest out-of-sample test and tuning |
 | `market_check.py` | Model vs Pinnacle on ATP tour matches |
@@ -308,4 +346,5 @@ stops being fun, Gambling Help Online (gamblinghelponline.org.au,
 
 Data: Jeff Sackmann / Tennis Abstract, CC BY-NC-SA 4.0
 (github.com/JeffSackmann/tennis_atp), via the archive at
-github.com/Aneeshers/tennis-sackmann-archive.
+github.com/Aneeshers/tennis-sackmann-archive. Results since June 2026:
+TennisMyLife (stats.tennismylife.org), non-commercial use.

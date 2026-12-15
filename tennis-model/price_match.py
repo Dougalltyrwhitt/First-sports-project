@@ -18,11 +18,15 @@ Hard no-bet rules (the price is still shown, but no stake is suggested):
     behind in their head to head with this opponent (0-3, 1-4, 0-5...).
 
 If a player played a 3-hour+ match yesterday, add --tired-a or --tired-b
-(the data is months behind, so you have to tell the script yourself).
+(the data has no match-day dates, so you have to tell the script yourself).
 This only changes the price if evaluate.py found the fatigue rule worth keeping.
 
 With --odds it shows the bookie margin, the market's fair probabilities,
 your model's probabilities, expected value and a 1/4 Kelly stake.
+Before pricing it fetches the latest ATP tour and Challenger results
+(update_results.py) if the last update is more than 12 hours old, so ratings
+are current without you doing anything. --no-update skips that.
+
 With --log it adds a row to tracking/paper_bets.csv (see tracker.py).
 """
 
@@ -35,11 +39,13 @@ import re
 import unicodedata
 
 from betting_math import expected_value, fair_odds, kelly_stake, remove_margin
+from update_results import update_if_old
 from elo_model import DEFAULT_PARAMS, HERE, load_matches, load_params, rule_adjustment, run_elo, win_probability
 
 LOG_FILE = os.path.join(HERE, "tracking", "paper_bets.csv")
 LOG_COLUMNS = ["logged_at", "event", "surface", "player_a", "player_b", "model_p_a", "bookie",
                "odds_a", "odds_b", "bet_on", "stake", "closing_odds_a", "closing_odds_b", "winner"]
+PLAYER_STALE_DAYS = 45   # warn when a player's newest result is this much older than the data's newest
 MIN_MATCHES_TO_BET = 30  # fewer than this: rating rests on too few results (see README)
 MAX_AGE = 33             # hard rule: never bet on a player older than this
 H2H_ALERT = 3            # no bet on a player behind by this many in the head to head
@@ -120,8 +126,12 @@ def main():
     ap.add_argument("--log", action="store_true", help="add this match to tracking/paper_bets.csv")
     ap.add_argument("--tired-a", action="store_true", help="player A played a 3h+ match yesterday")
     ap.add_argument("--tired-b", action="store_true", help="player B played a 3h+ match yesterday")
+    ap.add_argument("--no-update", action="store_true",
+                    help="don't fetch new results first (by default it does, if the last update is 12h+ old)")
     args = ap.parse_args()
 
+    if not args.no_update:
+        update_if_old()
     params = {**DEFAULT_PARAMS, **(load_params() or {})}
     df = load_matches()
     _, players = run_elo(df, params)
@@ -177,7 +187,13 @@ def main():
     days_stale = (dt.datetime.now() - data_end.to_pydatetime()).days
     if days_stale > 14:
         print(f"  WARNING: results data ends {data_end:%Y-%m-%d} ({days_stale} days ago). Recent form, "
-              "injuries and new players are missing. See README 'Keeping data current'.")
+              "injuries and new players are missing. Run update_results.py first.")
+    for pl in (a, b):
+        gap_days = (data_end - pl.last_date).days
+        if gap_days > PLAYER_STALE_DAYS:
+            print(f"  WARNING: {pl.name}'s newest result in the data is {pl.last_date:%Y-%m-%d}, {gap_days} days "
+                  "before the newest results. If he has played since (often ITF M15/M25, which the free "
+                  "update doesn't cover), his rating is out of date. Treat this price with caution.")
 
     bet_on, stake = "", 0.0
     if args.odds:
