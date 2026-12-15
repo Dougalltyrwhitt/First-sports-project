@@ -58,6 +58,50 @@ Checks done for hidden mistakes:
 - **Data sanity.** No duplicate matches. Walkovers removed. Surface names
   tidied up.
 
+### Extra rules tested (December 2026)
+
+Each rule was tuned on 2021-2023 and scored on the 2024+ test matches, on its
+own, against plain Elo (test log loss 0.5970). `evaluate.py` prints this table
+every time you run it.
+
+| Rule | Test log loss change | Verdict |
+|------|---------------------:|---------|
+| **Age**: 4 rating points off per year older than the opponent | **-0.0017** (better every test year) | **Kept** (now on) |
+| Form: last 10 matches vs what Elo expected | -0.0001 | Dropped: within noise |
+| Head to head vs what Elo expected | 0 (tuning picked "off") | Dropped |
+| Fatigue: 3h+ match the round before, same event | about 0 | Not on by default (see below) |
+
+With the age rule the overall test log loss is **0.5953** (was 0.5970).
+
+What this means in tennis terms:
+- **Age is the real one.** Elo is slow to notice that young players are still
+  improving and older ones are fading. Teenagers win about 3 points more often
+  than plain Elo says, and over-35s about 5 points less. This shows up the same
+  way in 2018-2023 and in 2024-2026.
+- **Form and head to head add nothing on top of Elo.** Elo already *is* a
+  form measure (recent results move the rating), and once ratings are taken
+  into account, past meetings don't predict the next one any better.
+- **Fatigue is real but rare.** Players coming off a 3h+ match the round
+  before won 43% of the time when Elo expected 46%, in every period checked.
+  But only about 1 match in 100 has this, so it can't move the overall score.
+  `price_match.py --tired-a` / `--tired-b` applies it (20 points) when you know
+  a player is tired. Caveats: the data has no match dates (only the tournament
+  start date), so "the round before in the same best-of-3 event" stands in for
+  "yesterday", and match length is only recorded at ATP tour and Challenger
+  level.
+
+### Hard no-bet rules in price_match.py
+
+`price_match.py` still shows the price, but suggests no stake when:
+- **Either player is over 33** on the day you run it (age is worked out from
+  the data and rolled forward to today). Over-33s are overrated by plain Elo,
+  so this is a sensible filter. The age rule above also corrects their price.
+- **Either player has fewer than 30 rated matches.** The data doesn't show a
+  cliff: the model's prices for newer players score fine. But between 20 and
+  50 matches it's slightly over-confident, and with few results the market
+  usually knows more (junior record, injuries). 30 is a middle ground. Change
+  `MIN_MATCHES_TO_BET` in `price_match.py` if you want it stricter.
+
 "Beats rankings" is the minimum bar. "Beats the bookie" is the real one, and it
 is still unmeasured for Challenger/ITF.
 
@@ -79,7 +123,7 @@ is still unmeasured for Challenger/ITF.
 | 2 | `python evaluate.py` | Tunes and tests the model (takes about 2 minutes). Saves the best settings |
 | 3 | `python elo_model.py` | Saves current ratings to `outputs/ratings.csv` and prints the top players |
 | 4 | `python market_check.py` | Compares the model with Pinnacle on ATP tour matches (needs odds files, see below) |
-| 5 | `python price_match.py "Name One" "Name Two" clay --odds 1.85 1.95 --log` | Prices a match, shows the edge, logs it |
+| 5 | `python price_match.py "Name One" "Name Two" clay --odds 1.85 1.95 --log` | Prices a match, shows the edge, logs it. Add `--tired-a` or `--tired-b` if a player played 3h+ yesterday |
 | 6 | `python tracker.py` | Paper-trading report: profit, closing line value, model vs market |
 | - | `python betting_math.py` | Worked example of the betting maths |
 
@@ -189,8 +233,8 @@ Elo only knows who beat whom, and on what surface. You know far more. Good
 features to test next, one at a time, measuring each with `evaluate.py` and
 `market_check.py`:
 
-- **Fatigue.** Matches played in the last 7-14 days, a long three-setter the
-  day before, coming through qualifying. (`outputs/predictions.csv` already has
+- **Fatigue.** Matches played in the last 7-14 days, coming through
+  qualifying. (A long match the round before is already tested: see above.) (`outputs/predictions.csv` already has
   "days since last event" for each player to get you started.)
 - **Travel and scheduling.** Continent or time-zone changes, back-to-back weeks
   in different regions, the end of a long clay swing.
