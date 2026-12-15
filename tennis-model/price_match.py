@@ -6,8 +6,10 @@ Examples (from the tennis-model folder):
     python price_match.py "Player One" "Player Two" hard --odds 1.85 1.95
     python price_match.py "Player One" "Player Two" hard --odds 1.85 1.95 --bookie Sportsbet --log
 
-Names don't need to be exact: the script finds the closest match and shows
-you who it picked, so CHECK the names it prints.
+Names must match a player in the data (capitals and accents don't matter, so
+"stan wawrinka" finds "Stan Wawrinka"). If a name isn't found, or more than one
+player has that name, the script stops, logs nothing, and suggests close
+spellings for you to copy. It never guesses.
 
 With --odds it shows the bookie margin, the market's fair probabilities,
 your model's probabilities, expected value and a 1/4 Kelly stake.
@@ -19,6 +21,8 @@ import csv
 import datetime as dt
 import difflib
 import os
+import re
+import unicodedata
 
 from betting_math import expected_value, fair_odds, kelly_stake, remove_margin
 from elo_model import DEFAULT_PARAMS, HERE, load_matches, load_params, run_elo, win_probability
@@ -34,12 +38,55 @@ MAX_GAP = 0.10        # don't suggest bets when model and market disagree by mor
                       # at that size the model is far more likely to be missing information
 
 
+def normalise(name):
+    """'  JOSÉ  pérez-Ruiz ' -> 'jose perez ruiz': ignore capitals, accents, hyphens and extra spaces."""
+    name = unicodedata.normalize("NFKD", str(name))
+    name = "".join(c for c in name if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[-.'’]", " ", name).lower().split())
+
+
+def describe(pl):
+    return f"{pl.name}  (last played {pl.last_date:%Y-%m-%d}, {pl.matches} rated matches)"
+
+
 def find_player(players, name):
-    names = {pl.name: pid for pid, pl in players.items()}
-    close = difflib.get_close_matches(name, names.keys(), n=1, cutoff=0.6)
-    if not close:
-        raise SystemExit(f"Couldn't find a player called '{name}'. Check spelling (use full name).")
-    return players[names[close[0]]]
+    """Return (player, None) for an exact match, or (None, error message) otherwise.
+
+    We deliberately do NOT guess: a wrong player gives a confident, wrong price.
+    """
+    target = normalise(name)
+    exact = [pl for pl in players.values() if normalise(pl.name) == target]
+    if len(exact) == 1:
+        return exact[0], None
+
+    if len(exact) > 1:
+        lines = [f"More than one player is called '{name}':"]
+        lines += [f"    {describe(pl)}" for pl in sorted(exact, key=lambda p: p.last_date, reverse=True)]
+        lines.append("  Either these are different people, or the data has split one player's record in two\n"
+                     "  (common in lower-tier results). Either way the rating can't be trusted, so skip\n"
+                     "  this match rather than guess.")
+        return None, "\n".join(lines)
+
+    # Not found: suggest players who share a word with the name (e.g. same surname),
+    # plus close spellings, most recently active first.
+    by_norm = {}
+    for pl in players.values():
+        by_norm.setdefault(normalise(pl.name), []).append(pl)
+    words = set(target.split())
+    similar = set(difflib.get_close_matches(target, by_norm.keys(), n=5, cutoff=0.75))
+    similar |= {n for n in by_norm if words <= set(n.split())}  # e.g. just the surname
+    if not similar:  # fall back to anyone sharing their surname (last word)
+        similar = {n for n in by_norm if target and n.split()[-1] == target.split()[-1]}
+    suggestions = sorted((pl for n in similar for pl in by_norm[n]), key=lambda p: p.last_date, reverse=True)[:8]
+
+    lines = [f"Player not found: '{name}'."]
+    if suggestions:
+        lines.append("  Did you mean one of these? (copy the name exactly)")
+        lines += [f"    {describe(pl)}" for pl in suggestions]
+    else:
+        lines.append("  No similar names either. Check the spelling and use their full name, "
+                     "or they may be missing from the data (see README 'Keeping data current').")
+    return None, "\n".join(lines)
 
 
 def main():
@@ -59,7 +106,12 @@ def main():
     data_end = df["date"].max()
 
     surface = args.surface.capitalize()
-    a, b = find_player(players, args.player_a), find_player(players, args.player_b)
+    (a, err_a), (b, err_b) = find_player(players, args.player_a), find_player(players, args.player_b)
+    errors = [e for e in (err_a, err_b) if e]
+    if errors:
+        raise SystemExit("\n\n".join(errors) + "\n\nNothing was priced or logged.")
+    if a is b:
+        raise SystemExit(f"Both names point to the same player ({a.name}). Nothing was priced or logged.")
     w = params["surface_weight"]
     ra, rb = a.blended(surface, w), b.blended(surface, w)
     p_a = win_probability(ra, rb)

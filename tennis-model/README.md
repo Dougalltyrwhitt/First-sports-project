@@ -83,6 +83,13 @@ is still unmeasured for Challenger/ITF.
 | 6 | `python tracker.py` | Paper-trading report: profit, closing line value, model vs market |
 | - | `python betting_math.py` | Worked example of the betting maths |
 
+**Player names in step 5.** Type the player's full name as it appears in the
+data. Capitals, accents and hyphens don't matter ("alex de-minaur" works). If a
+name isn't found, the script stops, logs nothing, and lists close spellings
+(for example, typing just "Wawrinka" suggests "Stan Wawrinka"). Copy one and run
+it again. If two players in the data share a name, it also stops rather than
+guess, because a price for the wrong player looks just as confident as a right one.
+
 ---
 
 ## The concepts, in plain language
