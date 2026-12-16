@@ -570,6 +570,34 @@ def pretend_bets(t):
             print(f"  {name:30s} {stakes:5,} bets, profit ${profit:8,.2f}, ROI {profit / stakes:+.1%}")
 
 
+def load_old_params():
+    """Settings without points-won ratings, saved by evaluate.py (None if there aren't any)."""
+    path = os.path.join(OUTPUT_DIR, "best_params_without_points.json")
+    if not os.path.exists(path):
+        return None
+    with open(path) as f:
+        return {**DEFAULT_PARAMS, **json.load(f)}
+
+
+def old_v_new(t):
+    """Same matches, same Betfair prices: did points-won ratings get closer to Betfair?"""
+    print("\n" + "=" * 70)
+    print("NEW MODEL (points won) v OLD MODEL (wins only), log loss")
+    print("=" * 70)
+    print("Change = new minus old, in thousandths. Negative = points won made the model better.\n")
+    print(f"{'level':30s}{'matches':>8}{'Betfair':>9}{'old':>9}{'new':>9}{'change':>9}   95% range")
+    groups = [(lv, t[t["level"] == lv]) for lv in t["level"].value_counts().index]
+    groups = [g for g in groups if len(g[1]) >= MIN_LEVEL_FOR_TABLE] + [("All levels", t)]
+    for name, g in groups:
+        lb = per_match_loss(g["p_bf"].to_numpy())
+        lo_, ln = per_match_loss(g["p_model_old"].to_numpy()), per_match_loss(g["p_model"].to_numpy())
+        d = ln - lo_
+        lo, hi = bootstrap_interval(d)
+        print(f"{name:30s}{len(g):>8,}{lb.mean():>9.4f}{lo_.mean():>9.4f}{ln.mean():>9.4f}{1000 * d.mean():>+9.1f}"
+              f"   {1000 * lo:+.1f} to {1000 * hi:+.1f}")
+    print("A 95% range entirely below 0 means points won really helped on these matches.")
+
+
 def verdict(losses, blends):
     print("\n" + "=" * 70)
     print("WHAT IT MEANS")
@@ -616,6 +644,10 @@ def main():
 
     print("\nPricing every matched match with the model as it stood that day (takes a minute or two)...")
     bf = price_with_model(bf, df, params)
+    old_params = load_old_params() if params.get("margin_weight", 0) else None
+    if old_params is not None:
+        print("...and again with the old model (no points won), to compare the two...")
+        bf["p_model_old_a"] = price_with_model(bf.copy(), df, old_params)["p_model_a"]
 
     t = bf[bf["p_model_a"].notna()].copy()
     experienced = (t["matches_a"] >= MIN_MATCHES) & (t["matches_b"] >= MIN_MATCHES)
@@ -625,13 +657,19 @@ def main():
     t["p_bf"] = np.where(t["a_won"], t["p_bf_a"], 1 - t["p_bf_a"])        # chance each gave the WINNER
     t["p_model"] = np.where(t["a_won"], t["p_model_a"], 1 - t["p_model_a"])
     t["p_bf"], t["p_model"] = clip(t["p_bf"]), clip(t["p_model"])
+    if old_params is not None:
+        t["p_model_old"] = clip(np.where(t["a_won"], t["p_model_old_a"], 1 - t["p_model_old_a"]))
     keep = ["off", "level", "surface", "name_a", "name_b", "ltp_a", "ltp_b", "p_bf_a", "p_model_a", "a_won",
             "matches_a", "matches_b", "last_result_a", "last_result_b", "how_a", "how_b", "market_id"]
+    if old_params is not None:
+        keep.insert(keep.index("p_model_a") + 1, "p_model_old_a")
     t[keep].to_csv(os.path.join(OUTPUT_DIR, "betfair_check.csv"), index=False)
     if len(t) < 50:
         raise SystemExit("Fewer than 50 usable matches: too few to say anything.")
 
     losses = loss_table(t)
+    if old_params is not None:
+        old_v_new(t)
     blends = blend_test(t)
     pretend_bets(t)
     verdict(losses, blends)
