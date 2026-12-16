@@ -253,10 +253,14 @@ def k_factor(k_scale, matches_played):
     return k_scale / (matches_played + 5) ** 0.4
 
 
-def run_elo(df, params=None):
+def run_elo(df, params=None, hook=None):
     """
     Go through every match in date order: predict first, then update.
     Returns (predictions table, dict of player_id -> Player).
+
+    hook (optional): a function called as hook(match, players) just BEFORE each
+    match is used, and once more as hook(None, players) at the end. betfair_check.py
+    uses it to read the ratings at any moment in time without peeking ahead.
     """
     p = dict(DEFAULT_PARAMS)
     if params:
@@ -277,6 +281,8 @@ def run_elo(df, params=None):
                             "h2h_wins", "winner_ace_rate", "winner_return_won",
                             "loser_ace_rate", "loser_return_won")}
     for m in df.itertuples(index=False):
+        if hook is not None:
+            hook(m, players)
         a, b = get(m.winner_id, m.winner_name), get(m.loser_id, m.loser_name)
         s = m.surface
 
@@ -343,6 +349,8 @@ def run_elo(df, params=None):
             if age == age:  # not missing
                 pl.age_seen = (m.date, float(age))
 
+    if hook is not None:
+        hook(None, players)
     preds = df.copy()
     for c, v in cols.items():
         preds[c] = v

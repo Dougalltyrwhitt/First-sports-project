@@ -142,6 +142,7 @@ is still unmeasured for Challenger/ITF.
 | 2 | `python evaluate.py` | Tunes and tests the model (takes about 2 minutes). Saves the best settings |
 | 3 | `python elo_model.py` | Saves current ratings to `outputs/ratings.csv` and prints the top players |
 | 4 | `python market_check.py` | Compares the model with Pinnacle on ATP tour matches (needs odds files, see below) |
+| 4b | `python betfair_check.py` | Compares the model with Betfair prices at every level, Challenger and ITF included (needs Betfair's historical data file, see below) |
 | 5 | `python price_match.py "Name One" "Name Two" clay --odds 1.85 1.95 --log` | Prices a match, shows the edge, logs it. Add `--tired-a` or `--tired-b` if a player played 3h+ yesterday |
 | 6 | `python tracker.py` | Paper-trading report: profit, closing line value, model vs market |
 | - | `python betting_math.py` | Worked example of the betting maths |
@@ -210,14 +211,25 @@ used. Settings are chosen on 2021-2023 and only scored on 2024+.
    the other, with a 95% range to show how much is luck. A mix that beats
    Pinnacle on a year it never saw ("HELPS") means the model knows something
    the market doesn't, even if the model loses to Pinnacle on its own.
-2. **Challenger/ITF (the markets you care about): log them yourself.** For
+2. **Every level, from Betfair's historical data.** Download Betfair's free
+   BASIC tennis data (historicdata.betfair.com), put the `.tar` file in a
+   `betfair/` folder next to the scripts (don't unpack it), run
+   `python update_results.py` and then `python betfair_check.py`. It takes
+   the last price traded before each match started, finds both players in the
+   data by name (and tells you how many it couldn't find), prices each match
+   with the model as it stood that day, and compares log loss by level
+   (ATP tour, Challenger, ITF) with a 95% luck range. It runs the same blend
+   test as market_check.py, picking the weight on one half of the period and
+   scoring it on the other. ITF results stop in June 2026, so ITF ratings are
+   stale and the ITF numbers will flatter Betfair until that's fixed.
+3. **Challenger/ITF (the markets you care about): log them yourself.** For
    each match you price, record the odds at PointsBet, Sportsbet or PlayUp when
    you look, then again just before the match (closing odds), and the result.
    `price_match.py --log` writes the first part. You fill in closing odds and
    the winner in `tracking/paper_bets.csv` (Excel works fine). Log every match
    you price, not just the ones you'd bet. That's how you measure model vs
    market without picking favourites.
-3. **The Odds API (the-odds-api.com).** Has a free tier with a monthly request
+4. **The Odds API (the-odds-api.com).** Has a free tier with a monthly request
    limit and can automate collecting current prices. Check which tennis
    tournaments and which Australian bookmakers it covers before relying on it.
    Lower-tier events may be patchy.

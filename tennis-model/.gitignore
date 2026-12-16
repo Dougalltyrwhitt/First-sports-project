@@ -5,3 +5,5 @@ odds/
 outputs/
 __pycache__/
 update.log
+# Betfair historical data (large, licensed: keep private)
+betfair/
