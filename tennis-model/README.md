@@ -36,19 +36,20 @@ are the lesson.
 
 Tuned on 2021 to 2023, tested on 60,320 matches from 2024 onwards. Both players
 needed 20+ previous matches; retirements were excluded. Lower is better for log
-loss. A coin flip scores 0.693.
+loss. A coin flip scores 0.693. These are for the full model (points-won
+ratings plus the age rule).
 
-| Level        | Matches | Elo log loss | Rankings-only log loss | Elo picks winner |
-|--------------|--------:|-------------:|-----------------------:|-----------------:|
-| All          | 60,320  | 0.597        | 0.637                  | 67.4%            |
-| ITF M15      | 15,809  | 0.593        | 0.639                  | 68.2%            |
-| ITF M25      | 11,523  | 0.558        | 0.608                  | 71.1%            |
-| Challenger   | 22,917  | 0.614        | 0.644                  | 65.7%            |
-| ATP tour     | 4,755   | 0.618        | 0.660                  | 65.3%            |
+| Level        | Matches | Elo log loss | Before points won | Rankings-only log loss | Elo picks winner |
+|--------------|--------:|-------------:|------------------:|-----------------------:|-----------------:|
+| All          | 60,320  | 0.592        | 0.595             | 0.637                  | 67.7%            |
+| ITF M15      | 15,809  | 0.587        | 0.591             | 0.639                  | 68.6%            |
+| ITF M25      | 11,523  | 0.556        | 0.558             | 0.608                  | 71.3%            |
+| Challenger   | 22,917  | 0.609        | 0.612             | 0.644                  | 66.2%            |
+| ATP tour     | 4,755   | 0.614        | 0.615             | 0.660                  | 65.1%            |
 
-The model is also well **calibrated**: when it says a favourite wins 70-75% of
-the time, favourites in that group won 71.4%. Best settings: K scale 250,
-surface weight 0.25.
+The model is well **calibrated**, if very slightly cautious: when it says a
+favourite wins 70-75% of the time, favourites in that group won 73.9%. Best
+settings: K scale 300, surface weight 0.25, points-won weight 1, age 4.
 
 Checks done for hidden mistakes:
 - **No lookahead.** Re-running the model with every result after 1 Jan 2025
@@ -59,10 +60,57 @@ Checks done for hidden mistakes:
 - **Data sanity.** No duplicate matches. Walkovers removed. Surface names
   tidied up.
 
+### Points-won ratings (December 2026): the biggest single improvement so far
+
+Plain Elo only learns who won. A 6-1 6-2 thrashing and a 7-6 7-6 scrape where
+the winner won fewer points than his opponent count exactly the same. Now each
+win counts by **the share of all points the winner won**: 52% of the points
+counts like a 0.78 "win", 55% like a 0.96 win, and a win on fewer points than
+the opponent counts below 0.5 (so the winner's rating can even dip). When a
+match has no point stats, the share of games won is used instead. The idea is
+that ~150 points are a far bigger sample of how well each player played than
+one win or loss. (`match_result` in `elo_model.py` has the details.)
+
+Which matches have point stats (serve points won, return points won):
+
+| Level | Years with point stats |
+|-------|------------------------|
+| ATP tour main draws | every year (about 95% of matches; a bit lower in 2025-26) |
+| Tour qualifying | about 60-85% in 2015-18, nearly 100% from 2019 |
+| Challenger | nearly 100%, every year |
+| ITF M15/M25 | **none before 2025**, about 97% in 2025 and 2026 (to 1 June) |
+| Results added by `update_results.py` (since June 2026) | used when TennisMyLife's file has them, otherwise games won |
+
+Tested the usual way (picked on 2021-2023, scored on 2024+, against the same
+model without it):
+
+| Version | Test log loss change | Noise | Verdict |
+|---------|--------------------:|------:|---------|
+| **Points won, games where no point stats** | **-0.0034** (better every test year) | 0.0004 | **Kept** (now on) |
+| Games won only | -0.0030 | 0.0003 | Slightly worse than using points |
+| Half points won, half plain win/loss | -0.0026 | 0.0002 | Weaker than going all in |
+
+With the age rule on top, the whole model went from 0.5953 to **0.5922**
+test log loss. That's about twice what the age rule gained, and it helps at
+every level: most at ITF M15 (-0.005) and Challenger (-0.004), least on the ATP
+tour (-0.001), where the market and plain Elo are already sharpest. The
+best K went up from 250 to 300: because each result is now a more reliable
+signal, the model can afford to move ratings faster.
+
+Not built: separate serve and return ratings. Points won already combines
+both, and the earlier "big server v poor returner" test found that how a
+player wins his points adds almost nothing once you know how many he wins.
+
+**Is it closer to Betfair?** `betfair_check.py` now prices every Betfair
+match with both the old and new model and prints a "NEW MODEL v OLD MODEL"
+table. That's the real test: run it (see step 4b).
+
 ### Extra rules tested (December 2026)
 
 Each rule was tuned on 2021-2023 and scored on the 2024+ test matches, on its
-own, against plain Elo (test log loss 0.5970). `evaluate.py` prints this table
+own, against plain Elo (test log loss 0.5970). These numbers are from
+before points-won ratings; re-tested on top of them, the age rule still wins
+(-0.0014) and every other rule is still out. `evaluate.py` prints this table
 every time you run it.
 
 | Rule | Test log loss change | Verdict |
@@ -139,10 +187,10 @@ is still unmeasured for Challenger/ITF.
 |------|---------|--------------|
 | 1 | `python download_data.py` | Downloads results 2015 to June 2026 into `data/` (about 50 MB) |
 | 1b | `python update_results.py` | Adds every ATP tour, qualifying and Challenger result since June 2026 and rebuilds the ratings. `price_match.py` also does this by itself when the last update is 12+ hours old |
-| 2 | `python evaluate.py` | Tunes and tests the model (takes about 2 minutes). Saves the best settings |
+| 2 | `python evaluate.py` | Tunes and tests the model (takes about 5 minutes). Saves the best settings, and decides whether points-won ratings stay on |
 | 3 | `python elo_model.py` | Saves current ratings to `outputs/ratings.csv` and prints the top players |
 | 4 | `python market_check.py` | Compares the model with Pinnacle on ATP tour matches (needs odds files, see below) |
-| 4b | `python betfair_check.py` | Compares the model with Betfair prices at every level, Challenger and ITF included (needs Betfair's historical data file, see below) |
+| 4b | `python betfair_check.py` | Compares the model with Betfair prices at every level, Challenger and ITF included, and old model v new (needs Betfair's historical data file, see below) |
 | 5 | `python price_match.py "Name One" "Name Two" clay --odds 1.85 1.95 --log` | Prices a match, shows the edge, logs it. Add `--tired-a` or `--tired-b` if a player played 3h+ yesterday |
 | 6 | `python tracker.py` | Paper-trading report: profit, closing line value, model vs market |
 | - | `python betting_math.py` | Worked example of the betting maths |

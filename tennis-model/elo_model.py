@@ -41,6 +41,13 @@ skipped for rating updates too, because "retired injured at 2-1 in the
 first set" doesn't tell us who's better. (Bookies have different rules for
 retirements, so check yours: see README.)
 
+Points won (margin_weight)
+--------------------------
+Optionally, a win doesn't count as a flat 1: it counts by how dominant it was,
+measured by the share of all POINTS each player won (or games, when a match
+has no point stats). A 6-1 6-2 win teaches the model more than a 7-6 7-6 scrape.
+See match_result() below. evaluate.py decides whether this is on.
+
 Extra rules (all switchable, all OFF by default)
 ------------------------------------------------
 These nudge the PREDICTION only. They never change the ratings themselves, so
@@ -113,12 +120,21 @@ DEFAULT_PARAMS = {
     "age_weight": 0.0,
     "lefty_weight": 0.0,
     "serve_matchup_weight": 0.0,
+    # Points-won ratings (changes the RATINGS themselves, see match_result). 0 = off.
+    "margin_weight": 0.0,
+    "margin_source": "points",   # "points" (games when point stats are missing) or "games" only
 }
 FORM_WINDOW = 10        # "form" = the last 10 matches
 H2H_SHRINK = 2          # head-to-head is divided by (meetings + 2)
 LONG_MATCH_MINUTES = 180
 PROXY_MIN_GAMES = 34
 AGE_MIN, AGE_MAX = 18, 38  # ages outside this range count as 18 or 38
+# Points-won ratings: how many Elo points one percentage point of share is "worth".
+# Picked on the 2021-2023 tuning years (evaluate.py never tunes on 2024+). For scale:
+# on average a player 100 Elo points better wins about 1.8% more of the points, but
+# Elo gaps are themselves fuzzy, so the real link is steeper than that average.
+ELO_PER_POINT_SHARE = 11000.0  # winning 1% more of the points ~ playing 110 Elo points better
+ELO_PER_GAME_SHARE = 5000.0    # winning 1% more of the games ~ playing 50 Elo points better
 SERVE_WINDOW = 30          # serve/return stats: a player's last 30 matches that have stats
 SERVE_MIN_MATCHES = 10     # ...and at least 10 of them, or the matchup rule stays silent
 # Spread of players' 30-match averages, measured on 2015-2020 only (so the test years can't leak in).
@@ -162,6 +178,13 @@ def load_matches(data_dir=DATA_DIR):
     games = df["score"].map(lambda sc: sum(int(x) + int(y) for x, y in re.findall(r"(\d+)-(\d+)", sc)))
     sets = df["score"].str.count(r"\d+-\d+")
     df["long"] = df["minutes"] >= LONG_MATCH_MINUTES
+    # Margin of victory, from the winner's side: share of all games won (from the score,
+    # known for almost every match) and share of all points won (needs serve stats).
+    lost = df["score"].map(lambda sc: sum(int(y) for _, y in re.findall(r"(\d+)-(\d+)", sc)))
+    df["games_share"] = ((games - lost) / games.where(games > 0)).astype(float)
+    w_pts = df["w_1stWon"] + df["w_2ndWon"] + df["l_svpt"] - df["l_1stWon"] - df["l_2ndWon"]
+    has_pts = (df["w_svpt"] > 20) & (df["l_svpt"] > 20)
+    df["points_share"] = (w_pts / (df["w_svpt"] + df["l_svpt"])).where(has_pts)
     df["long_proxy"] = df["long"] | (df["minutes"].isna() & (sets >= 3) & (games >= PROXY_MIN_GAMES))
 
     # All matches in a tournament share its start date, so sort by round too.
@@ -249,6 +272,38 @@ def is_tired(player, tourney_id, best_of, proxy):
     return lm[2] if proxy else lm[1]
 
 
+def match_result(m, p):
+    """
+    POINTS-WON RATINGS. The "result" Elo learns from, from the winner's side.
+    Plain Elo uses 1: a win is a win, whether it was 6-0 6-0 or a lucky 7-6 7-6.
+    With margin_weight above 0, the result also says HOW the match went: the share
+    of all points the winner won is turned into the win chance that level of play
+    usually goes with (games won when a match has no point stats, e.g. most ITF
+    matches before 2025):
+
+        winner won 50.5% of the points -> counts like 0.58 (a coin-flip match)
+        winner won 52%                 -> 0.78
+        winner won 55%                 -> 0.96 (a thrashing)
+        winner won FEWER points (49%)  -> 0.37: his rating can drop despite the win
+
+        result = (1 - margin_weight) x 1 + margin_weight x (that win chance)
+
+    Why it helps: who won a single match is a noisy coin toss, but 150-odd points
+    are a much bigger sample of how well each player actually played. Elo then
+    moves the ratings by K x (result - expected), exactly as before.
+    """
+    weight = p.get("margin_weight", 0.0)
+    if not weight:
+        return 1.0
+    share, per = m.points_share, ELO_PER_POINT_SHARE
+    if p.get("margin_source", "points") == "games" or share != share:  # no point stats -> games
+        share, per = m.games_share, ELO_PER_GAME_SHARE
+    if share != share:  # no usable score either: a plain win
+        return 1.0
+    margin = 1.0 / (1.0 + 10 ** (-(share - 0.5) * per / 400.0))
+    return (1 - weight) + weight * margin
+
+
 def k_factor(k_scale, matches_played):
     return k_scale / (matches_played + 5) ** 0.4
 
@@ -310,16 +365,17 @@ def run_elo(df, params=None, hook=None):
 
         # (2) UPDATE (skipped for retirements).
         if not m.retired:
+            result = match_result(m, p)  # 1 for a plain win; less for a narrow one (see match_result)
             p_ovr = win_probability(a.overall, b.overall)
-            a_change = k_factor(p["k_scale"], a.matches) * (1 - p_ovr)
-            b_change = k_factor(p["k_scale"], b.matches) * (1 - p_ovr)
+            a_change = k_factor(p["k_scale"], a.matches) * (result - p_ovr)
+            b_change = k_factor(p["k_scale"], b.matches) * (result - p_ovr)
             a.overall += a_change
             b.overall -= b_change
 
             ra, rb = a.surface.get(s, START_RATING), b.surface.get(s, START_RATING)
             p_srf = win_probability(ra, rb)
-            a.surface[s] = ra + k_factor(p["k_scale"], a.surface_matches.get(s, 0)) * (1 - p_srf)
-            b.surface[s] = rb - k_factor(p["k_scale"], b.surface_matches.get(s, 0)) * (1 - p_srf)
+            a.surface[s] = ra + k_factor(p["k_scale"], a.surface_matches.get(s, 0)) * (result - p_srf)
+            b.surface[s] = rb - k_factor(p["k_scale"], b.surface_matches.get(s, 0)) * (result - p_srf)
 
             for pl in (a, b):
                 pl.matches += 1

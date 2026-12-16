@@ -33,6 +33,17 @@ Each rule is tested ON ITS OWN against plain Elo:
 A rule is kept only if it lowers 2024+ log loss by more than twice the
 "noise" (the amount the gain could wobble by luck alone). Kept rules are
 saved in best_params.json, so price_match.py and market_check.py use them.
+
+Testing points-won ratings
+--------------------------
+Points-won ratings (see match_result in elo_model.py) change the ratings
+themselves, so they need fresh Elo runs. After the usual K / surface tuning,
+we try "how much the result counts by points won" (margin_weight 0.5, 0.75, 1)
+with every K, pick the best on 2021-2023, and score it on 2024+ against plain
+Elo with the same keep-only-if-beyond-noise rule. Then the extra rules are
+re-tested on top of whichever ratings won. The settings WITHOUT points won are
+saved too (outputs/best_params_without_points.json) so betfair_check.py can
+show old and new side by side.
 """
 
 import json
@@ -47,6 +58,7 @@ TUNE_START, TEST_START = "2021-01-01", "2024-01-01"
 MIN_MATCHES = 20
 K_GRID = [150, 200, 250, 300, 400]
 SURFACE_GRID = [0.0, 0.25, 0.5, 0.75, 1.0]
+MARGIN_GRID = [0.5, 0.75, 1.0]  # points-won ratings: share of the result that comes from points won
 # Strengths to try for each extra rule (Elo points). 0 = off. Negative values are
 # included so the data can say "the opposite is true" (e.g. hot streaks cool off).
 RULES = [
@@ -85,12 +97,13 @@ def per_match_loss(p):
     return -np.log(np.clip(p, 1e-12, 1))
 
 
-def test_rules(preds, base, tune_mask, test_mask):
+def test_rules(preds, base, tune_mask, test_mask, show=True):
     """Try each extra rule on its own; return the settings of the ones that earn their place."""
+    print_ = print if show else (lambda *a, **k: None)
     base_test = per_match_loss(preds.loc[test_mask, "p_elo"])
     years = preds.loc[test_mask, "date"].dt.year
-    print(f"\nExtra rules, each on its own (plain Elo test log loss {base_test.mean():.4f}):")
-    print(f"  {'rule':58s}{'best strength':>14s}{'test change':>13s}{'noise':>8s}  {'each test year':16s} verdict")
+    print_(f"\nExtra rules, each on its own (Elo with no extra rules: test log loss {base_test.mean():.4f}):")
+    print_(f"  {'rule':58s}{'best strength':>14s}{'test change':>13s}{'noise':>8s}  {'each test year':16s} verdict")
     kept = {}
     for label, key, grid, extra in RULES:
         best_v = min(grid, key=lambda v: log_loss(apply_rules(preds[tune_mask], {**base, **extra, key: v})))
@@ -100,7 +113,7 @@ def test_rules(preds, base, tune_mask, test_mask):
         by_year = " ".join("+" if d > 0 else "-" if d < 0 else "=" for d in diff.groupby(years).mean())
         keep = best_v != 0 and change < -2 * noise
         verdict = "KEEP" if keep else ("off (tuning chose 0)" if best_v == 0 else "drop (gain is within noise)")
-        print(f"  {label:58s}{best_v:>14}{change:>+13.5f}{noise:>8.5f}  {by_year:16s} {verdict}")
+        print_(f"  {label:58s}{best_v:>14}{change:>+13.5f}{noise:>8.5f}  {by_year:16s} {verdict}")
         if keep and (key not in kept or change < kept[key][1]):
             kept[key] = ({key: best_v, **extra}, change)
     chosen = {}
@@ -108,9 +121,46 @@ def test_rules(preds, base, tune_mask, test_mask):
         chosen.update(settings)
     if chosen:
         combo = per_match_loss(apply_rules(preds[test_mask], {**base, **chosen})).mean()
-        print(f"  All kept rules together: test log loss {combo:.4f} ({combo - base_test.mean():+.4f})")
-    print("  ('test change' below 0 = better. 'each test year': - means better that year, + worse.)")
+        print_(f"  All kept rules together: test log loss {combo:.4f} ({combo - base_test.mean():+.4f})")
+    print_("  ('test change' below 0 = better. 'each test year': - means better that year, + worse.)")
     return chosen
+
+
+def test_points_won(df, base, plain, tune_mask, test_mask):
+    """
+    Points-won ratings v plain Elo. Tries every margin_weight x K (surface weight
+    kept), picks the best on the tuning years, scores it on the test years.
+    Returns (settings to use, predictions to use).
+    """
+    print("\nPoints-won ratings (a win counts by the share of points won; games where there are no point stats):")
+    print("  Tuning log loss, 2021-2023:")
+    print("  k_scale  " + "".join(f"weight={mw:<6}" for mw in MARGIN_GRID))
+    best, best_ll = None, float("inf")
+    for k in K_GRID:
+        line = f"  {k:<8} "
+        for mw in MARGIN_GRID:
+            params = {**base, "k_scale": k, "margin_weight": mw}
+            preds, _ = run_elo(df, params)
+            ll = log_loss(preds.loc[tune_mask, "p_elo"])
+            line += f"{ll:<13.4f}"
+            if ll < best_ll:
+                best, best_ll, best_preds = params, ll, preds
+        print(line)
+    plain_tune = log_loss(plain.loc[tune_mask, "p_elo"])
+    diff = per_match_loss(best_preds.loc[test_mask, "p_elo"]) - per_match_loss(plain.loc[test_mask, "p_elo"])
+    change, noise = diff.mean(), diff.std() / np.sqrt(len(diff))
+    years = plain.loc[test_mask, "date"].dt.year
+    by_year = " ".join("+" if d > 0 else "-" for d in diff.groupby(years).mean())
+    level = plain.loc[test_mask, "level"]
+    keep = best_ll < plain_tune and change < -2 * noise
+    print(f"  Best: K {best['k_scale']}, weight {best['margin_weight']} (plain Elo tuning log loss {plain_tune:.4f})")
+    print(f"  TEST change v plain Elo: {change:+.5f} (noise {noise:.5f}), each test year: {by_year}"
+          f"  -> {'KEEP' if keep else 'drop (gain is within noise)'}")
+    print("  By level: " + ", ".join(f"{lv} {d:+.4f}" for lv, d in diff.groupby(level).mean().items()
+                                     if (level == lv).sum() >= 300))
+    if keep:
+        return best, best_preds
+    return dict(base), plain
 
 
 def ranking_baseline(df, tune_mask, test_mask):
@@ -142,12 +192,20 @@ def main():
         print(line)
     print(f"Best settings: {best}")
 
-    preds, _ = run_elo(df, best)
-    tune_mask = scored(preds, TUNE_START, TEST_START)
-    test_mask = scored(preds, TEST_START)
+    plain, _ = run_elo(df, best)
+    tune_mask = scored(plain, TUNE_START, TEST_START)
+    test_mask = scored(plain, TEST_START)
+    plain_best = {**best, **test_rules(plain, best, tune_mask, test_mask, show=False)}
+
+    best, preds = test_points_won(df, best, plain, tune_mask, test_mask)
     best.update(test_rules(preds, best, tune_mask, test_mask))
     preds["p_winner"] = apply_rules(preds, best)
     print(f"Final settings: {best}")
+    if best.get("margin_weight", 0):
+        old_ll = log_loss(apply_rules(plain[test_mask], plain_best))
+        new_ll = log_loss(preds.loc[test_mask, "p_winner"])
+        print(f"Whole model, test log loss: {new_ll:.4f} with points won, {old_ll:.4f} without "
+              f"({new_ll - old_ll:+.4f}).")
     test = preds[test_mask].copy()
     test["p_rank"] = ranking_baseline(preds, tune_mask, test_mask)
 
@@ -173,6 +231,8 @@ def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     with open(os.path.join(OUTPUT_DIR, "best_params.json"), "w") as f:
         json.dump(best, f, indent=2)
+    with open(os.path.join(OUTPUT_DIR, "best_params_without_points.json"), "w") as f:
+        json.dump(plain_best, f, indent=2)
     test.to_csv(os.path.join(OUTPUT_DIR, "test_predictions.csv"), index=False)
     print("\nSaved outputs/best_params.json and outputs/test_predictions.csv")
 
