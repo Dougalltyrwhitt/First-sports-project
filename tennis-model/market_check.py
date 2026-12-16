@@ -32,6 +32,11 @@ What it reports
    Pinnacle's price. Shows number of bets, profit and ROI.
    Treat small samples with great suspicion: a few hundred bets can show
    +10% or -10% purely by luck.
+3. A blend test: mix a little of the model into Pinnacle's probability and
+   see if the mix has LOWER log loss than Pinnacle alone. If it does, the
+   model knows something the market doesn't, even if it loses on its own.
+   The mixing weight is always picked on other years and scored on a year
+   it never saw, so the result can't flatter itself.
 """
 
 import glob
@@ -48,6 +53,8 @@ ODDS_DIR = os.path.join(HERE, "odds")
 MIN_EDGE = 0.03          # only "bet" when model EV is above +3%
 MIN_MATCHES = 20         # both players need this many rated matches
 TEST_START = "2024-01-01"
+BLEND_WEIGHTS = [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5]   # share of the model in the mix
+BOOTSTRAP_RUNS = 2000
 
 
 def name_keys_sackmann(full_name):
@@ -113,6 +120,113 @@ def attach_model(odds, preds):
     return odds[found]
 
 
+def clip(p):
+    return np.clip(np.asarray(p, dtype=float), 1e-6, 1 - 1e-6)
+
+
+def logit(p):
+    p = clip(p)
+    return np.log(p / (1 - p))
+
+
+def blend(p_pin, p_model, w, method):
+    """
+    Mix the two probabilities: w is the model's share (0 = pure Pinnacle).
+      linear:   (1 - w) * Pinnacle + w * model
+      log-odds: the same mix, but done on the log-odds scale, which lets a
+                confident source pull harder near 0% and 100%.
+    """
+    if method == "linear":
+        return clip((1 - w) * p_pin + w * p_model)
+    z = (1 - w) * logit(p_pin) + w * logit(p_model)
+    return clip(1 / (1 + np.exp(-z)))
+
+
+def per_match_loss(p):
+    """Every row is from the winner's side, so the loss is -log(p the winner had)."""
+    return -np.log(clip(p))
+
+
+def bootstrap_interval(diff, runs=BOOTSTRAP_RUNS, seed=1):
+    """95% range for the average of diff, by re-drawing the matches at random many times."""
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(diff), size=(runs, len(diff)))
+    means = diff[idx].mean(axis=1)
+    return np.percentile(means, [2.5, 97.5])
+
+
+def blend_test(odds):
+    """
+    Does mixing the model into Pinnacle beat Pinnacle alone?
+
+    Fair test ("leave one year out"): for each year, the best weight is picked
+    using only the OTHER years, then scored on that year. With 2024 and 2025
+    that means: pick on 2024, check on 2025, and pick on 2025, check on 2024.
+    """
+    years = odds["Date"].dt.year.to_numpy()
+    p_pin = odds["p_pinnacle"].to_numpy()
+    p_model = odds["p_model"].to_numpy()
+    loss_pin = per_match_loss(p_pin)
+    methods = ["linear", "log-odds"]
+    year_list = sorted(set(years))
+
+    print("\n" + "=" * 70)
+    print("BLEND TEST: Pinnacle mixed with a bit of the model")
+    print("=" * 70)
+    print("Numbers are log loss MINUS Pinnacle's log loss, in thousandths.")
+    print("Negative = the mix beat Pinnacle. Positive = the mix was worse.")
+
+    loss = {m: {w: per_match_loss(blend(p_pin, p_model, w, m)) for w in BLEND_WEIGHTS} for m in methods}
+    header = "model share " + "".join(f"{m + ' ' + str(y):>16}" for m in methods for y in year_list)
+    print("\n" + header)
+    for w in BLEND_WEIGHTS:
+        cells = []
+        for m in methods:
+            for y in year_list:
+                mask = years == y
+                cells.append(1000 * (loss[m][w][mask].mean() - loss_pin[mask].mean()))
+        print(f"{w:>10.0%}  " + "".join(f"{c:>+16.2f}" for c in cells))
+    for y in year_list:
+        print(f"  {y}: {int((years == y).sum()):,} matches, Pinnacle log loss {loss_pin[years == y].mean():.4f}")
+
+    if len(year_list) < 2:
+        print("\nOnly one year of odds, so the weight can't be picked on a separate year.")
+        print("Add another year's odds file to the odds folder for the fair test.")
+        return
+
+    print("\nFAIR TEST: weight picked on the other year(s), scored on the year shown")
+    verdicts = {}
+    for m in methods:
+        out_of_sample = np.empty(len(odds))
+        print(f"\n  {m} mix:")
+        for y in year_list:
+            pick = years != y
+            best_w = min(BLEND_WEIGHTS, key=lambda w: loss[m][w][pick].mean())
+            mask = years == y
+            out_of_sample[mask] = loss[m][best_w][mask]
+            d = loss[m][best_w][mask] - loss_pin[mask]
+            lo, hi = bootstrap_interval(d)
+            print(f"    {y}: picked model share {best_w:.0%} -> {1000 * d.mean():+.2f} "
+                  f"(95% range {1000 * lo:+.2f} to {1000 * hi:+.2f})")
+        d = out_of_sample - loss_pin
+        lo, hi = bootstrap_interval(d)
+        verdicts[m] = (d.mean(), lo, hi)
+        print(f"    All years together: {1000 * d.mean():+.2f} (95% range {1000 * lo:+.2f} to {1000 * hi:+.2f})")
+
+    print("\nWHAT IT MEANS")
+    for m, (mean, lo, hi) in verdicts.items():
+        if hi < 0:
+            msg = "HELPS. The mix beat Pinnacle on years it never saw, by more than luck explains."
+        elif lo > 0:
+            msg = "HURTS. Adding the model made Pinnacle worse."
+        else:
+            msg = "CAN'T TELL. The difference is within what luck alone produces."
+        print(f"  {m:>8} mix: {msg}")
+    print("  If a mix HELPS, the model holds some information the market doesn't,")
+    print("  and the best weight above is roughly how much to trust it vs Pinnacle.")
+    print("  If not, the model adds nothing Pinnacle doesn't already know (yet).")
+
+
 def main():
     params = load_params()
     preds, _ = run_elo(load_matches(), params)
@@ -147,6 +261,8 @@ def main():
         print(f"  {stakes:,} bets, profit ${profit:,.2f}, ROI {roi:+.1%}")
     print("\nIf ROI is negative: normal. The model's 'edges' are mostly the model being wrong.")
     print("Each improvement you make, re-run this and see if the gap to Pinnacle shrinks.")
+
+    blend_test(odds)
 
 
 if __name__ == "__main__":

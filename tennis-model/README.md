@@ -203,6 +203,13 @@ used. Settings are chosen on 2021-2023 and only scored on 2024+.
    Pinnacle's margin-free probabilities, and a pretend flat-stake betting test.
    Expect Pinnacle to win. Use it as your scoreboard: each improvement should
    shrink the gap.
+
+   It also runs a **blend test**: it mixes a little of the model (5% to 50%)
+   into Pinnacle's probability and checks whether the mix has lower log loss
+   than Pinnacle alone. The mixing weight is picked on one year and scored on
+   the other, with a 95% range to show how much is luck. A mix that beats
+   Pinnacle on a year it never saw ("HELPS") means the model knows something
+   the market doesn't, even if the model loses to Pinnacle on its own.
 2. **Challenger/ITF (the markets you care about): log them yourself.** For
    each match you price, record the odds at PointsBet, Sportsbet or PlayUp when
    you look, then again just before the match (closing odds), and the result.
