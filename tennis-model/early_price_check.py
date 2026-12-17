@@ -236,48 +236,89 @@ def gap_closed(t):
     return out
 
 
-def collect_bets(t, p_col, edge, label):
-    """(level, profit per $1, CLV) for every bet the rule makes, using probabilities in p_col."""
-    rows = []
-    for r in t[t[f"p_a_{label}"].notna()].itertuples():
-        pa = getattr(r, p_col)
-        for side, p in (("a", pa), ("b", 1 - pa)):
-            price = getattr(r, f"odds_{side}_{label}")
-            net = 1 + (price - 1) * (1 - COMMISSION)
-            if p * net - 1 > edge:
-                won = r.a_won if side == "a" else not r.a_won
-                p_close = r.p_a_close if side == "a" else 1 - r.p_a_close
-                clv = price * p_close - 1 if p_close == p_close else np.nan
-                rows.append((r.level, (net - 1) if won else -1.0, clv))
-    return pd.DataFrame(rows, columns=["level", "profit", "clv"])
+N_FAKE = 200   # how many times the fake model is reshuffled
+
+
+def collect_bets(t, p_model, edge, label):
+    """
+    Every bet the rule makes at this time, using model probabilities p_model (one per row of t).
+    Returns a table: level, year, profit per $1 (after commission), and CLV before and after
+    commission. CLV = what $1 at your price is worth if the fair closing price is the truth:
+        before commission: price x p_close - 1
+        after commission:  (1 + (price - 1) x 0.95) x p_close - 1   <- the one that pays
+    """
+    have = t[f"p_a_{label}"].notna().to_numpy()
+    parts = []
+    for side in ("a", "b"):
+        p = p_model if side == "a" else 1 - p_model
+        price = t[f"odds_{side}_{label}"].to_numpy()
+        net = 1 + (price - 1) * (1 - COMMISSION)
+        won = t["a_won"].to_numpy().astype(bool)
+        won = won if side == "a" else ~won
+        p_close = t["p_a_close"].to_numpy() if side == "a" else 1 - t["p_a_close"].to_numpy()
+        bet = have & (p * net - 1 > edge)
+        parts.append(pd.DataFrame({
+            "level": t["level"].to_numpy()[bet], "year": t["off"].dt.year.to_numpy()[bet],
+            "profit": np.where(won, net - 1, -1.0)[bet],
+            "clv_gross": (price * p_close - 1)[bet], "clv": (net * p_close - 1)[bet]}))
+    return pd.concat(parts, ignore_index=True)
+
+
+def fake_clv(t, edge, label, rng):
+    """
+    CLV (after commission) of N_FAKE fake models: the model's probabilities shuffled between
+    matches OF THE SAME LEVEL, so each fake has the same spread of opinions but knows nothing.
+    Returns {level: array of N_FAKE average CLVs}. Its top 2.5% is what pure luck plus early
+    prices settling down can produce: the real model has to beat that.
+    """
+    levels = t["level"].to_numpy()
+    groups = {lv: np.where(levels == lv)[0] for lv in np.unique(levels)}
+    base = t["p_model_a"].to_numpy()
+    out = {}
+    for _ in range(N_FAKE):
+        fake = base.copy()
+        for idx in groups.values():
+            fake[idx] = base[rng.permutation(idx)]
+        b = collect_bets(t, fake, edge, label)
+        out.setdefault("All levels", []).append(b["clv"].mean())
+        for lv, g in b.groupby("level"):
+            out.setdefault(lv, []).append(g["clv"].mean())
+    return {k: np.array(v) for k, v in out.items()}
 
 
 def pretend_bets(t):
     print("\n" + "=" * 78)
     print("3. PRETEND $1 BACK BETS AT THE EARLY PRICE (after 5% commission)")
     print("=" * 78)
-    print("CLV = how much better your price was than the fair closing price. Positive is good.")
-    print("'Fake model' = the model's own probabilities shuffled between matches, so it knows nothing.")
-    print("It shows how much CLV you'd get just from early prices settling down: the real model")
-    print("needs to beat THAT, not zero.\n")
+    print("CLV = what each $1 at your price is worth if the fair closing price is the truth,")
+    print("AFTER Betfair's 5% commission (the number that pays). 'gross' = before commission.")
+    print(f"'Fake' = the same bets picked by {N_FAKE} fake models (the model's numbers shuffled between")
+    print("matches of the same level, so they know nothing). 'fake top' is the best 2.5% of them:")
+    print("the real model's CLV range has to sit ABOVE that, not just above zero.\n")
     out = {}
+    rng = np.random.default_rng(7)
     for edge in EDGES:
         print(f"  Bet when model EV > {edge:.0%}:")
         for label, _ in HORIZONS[:-1]:
-            b = collect_bets(t, "p_model_a", edge, label)
-            fake = collect_bets(t, "p_fake_a", edge, label)["clv"].mean()
+            b = collect_bets(t, t["p_model_a"].to_numpy(), edge, label)
+            fakes = fake_clv(t, edge, label, rng)
             for name in ["All levels"] + list(b["level"].value_counts().index):
                 g = b if name == "All levels" else b[b["level"] == name]
                 if len(g) < 20:
                     continue
                 p = g["profit"].to_numpy()
                 lo, hi = bootstrap_interval(p)
-                clv = g["clv"].dropna()
-                c_lo, c_hi = bootstrap_interval(clv.to_numpy()) if len(clv) >= 20 else (np.nan, np.nan)
-                out[(edge, label, name)] = (len(g), p.mean(), lo, hi, clv.mean(), c_lo, c_hi, fake)
-                print(f"    {label:>4} {name:28s}{len(g):6,} bets  ROI {p.mean():+7.1%} ({lo:+.0%} to {hi:+.0%})"
-                      f"   CLV {clv.mean():+6.1%} ({c_lo:+.1%} to {c_hi:+.1%})")
-            print(f"    {label:>4} {'(fake model, all levels)':28s}{'':>6}        {'':>27}   CLV {fake:+6.1%}")
+                clv = g["clv"].dropna().to_numpy()
+                c_lo, c_hi = bootstrap_interval(clv) if len(clv) >= 20 else (np.nan, np.nan)
+                f = fakes.get(name, np.array([np.nan]))
+                f_mid, f_top = np.nanmean(f), np.nanpercentile(f, 97.5)
+                by_year = {y: gy["clv"].mean() for y, gy in g.groupby("year") if len(gy) >= 20}
+                out[(edge, label, name)] = dict(n=len(g), roi=p.mean(), clv=clv.mean(), c_lo=c_lo, c_hi=c_hi,
+                                                gross=g["clv_gross"].mean(), f_mid=f_mid, f_top=f_top,
+                                                by_year=by_year)
+                print(f"    {label:>4} {name:26s}{len(g):6,} bets  ROI {p.mean():+6.1%} ({lo:+.0%} to {hi:+.0%})"
+                      f"  CLV {clv.mean():+5.1%} ({c_lo:+.1%} to {c_hi:+.1%})  gross {g['clv_gross'].mean():+.1%}"
+                      f"  fake {f_mid:+.1%}, fake top {f_top:+.1%}")
         print()
     return out
 
@@ -294,23 +335,30 @@ def verdict(losses, gaps, bets):
     print()
     for (name, label), (n, share, lo, hi) in gaps.items():
         if lo > 0:
-            msg = "the price DOES move toward the model. A real sign of an edge at this time."
+            msg = "the price does move toward the model (the model knows something the early price doesn't)."
         elif hi < 0:
             msg = "the price moves AWAY from the model: the market knows something the model doesn't."
         else:
             msg = "no clear move either way."
         print(f"  {name}, from {label}: {msg}")
     print()
-    good = [(k, v) for k, v in bets.items() if v[5] == v[5] and v[5] > max(0, v[7])]
+    good = {k: v for k, v in bets.items() if v["c_lo"] == v["c_lo"] and v["c_lo"] > max(0, v["f_top"])}
+    print(f"  {len(bets)} bet groups were tested. Even with no edge at all, about 1 in 40 would pass by luck,")
+    print("  so one or two passes on their own prove little. Groups that pass AND are positive in every year")
+    print("  are the ones worth taking seriously.")
     if good:
-        print("  Closing line value above zero AND above the fake model (more than luck explains) for:")
-        for (edge, label, name), v in good:
-            print(f"    EV > {edge:.0%}, {label} out, {name}: CLV {v[4]:+.1%} over {v[0]:,} bets")
-        print("  That's the result to chase: test it going forward with tracker.py before real money.")
+        print("\n  CLV after commission above zero AND above the best fake models for:")
+        for (edge, label, name), v in good.items():
+            years = ", ".join(f"{y} {c:+.1%}" for y, c in sorted(v["by_year"].items()))
+            steady = v["by_year"] and all(c > 0 for c in v["by_year"].values())
+            print(f"    EV > {edge:.0%}, {label} out, {name}: CLV {v['clv']:+.1%} over {v['n']:,} bets"
+                  f"   by year: {years or 'too few'}{'   <- positive every year' if steady else ''}")
+        print("  If that's real, long-run ROI should be roughly the CLV. Test it going forward with")
+        print("  tracker.py, at prices you can actually get, before real money.")
     else:
-        print("  No bet group got better prices than the close by more than luck explains.")
-        print("  Betting early doesn't rescue the model yet: early disagreements mostly mean the model is wrong.")
-    print("\n  Six weeks is short. Prices you could really have got may be worse than last traded prices.")
+        print("\n  No bet group's CLV after commission beat both zero and the best fake models.")
+    print("\n  Last traded prices aren't always prices you could get: early markets are thin, so the price")
+    print("  you could actually back at was often a tick or two worse. Real CLV will be lower than shown.")
 
 
 def main():
@@ -335,7 +383,6 @@ def main():
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     t.drop(columns=["id_a", "id_b"]).to_csv(os.path.join(OUTPUT_DIR, "early_price_check.csv"), index=False)
 
-    t["p_fake_a"] = np.random.default_rng(7).permutation(t["p_model_a"].to_numpy())
     losses = log_loss_by_time(t)
     gaps = gap_closed(t)
     bets = pretend_bets(t)
