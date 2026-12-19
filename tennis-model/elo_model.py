@@ -91,6 +91,12 @@ points; 0 means "off". evaluate.py tests whether each one earns its place.
                    counted when "above"/"below"), minus the same the other
                    way round. Elo already knows who is better overall; this
                    asks whether this particular style clash adds anything.
+  grass_serve_weight  BIG SERVER ON GRASS (ON by default, 20). On grass only,
+                   points per standard deviation (about 3.3 percentage points)
+                   of ace-rate edge over the opponent. Ace rate = last 30
+                   matches with stats. On grass, the clearly bigger server won
+                   about 59% when Elo expected 54%, in 2021-23 and again in
+                   2024-26. Never touches clay or hard-court matches.
 
 Honesty rule: every prediction is made BEFORE the match result is used, so
 each one is a genuine out-of-sample forecast, the same as when you bet.
@@ -120,6 +126,7 @@ DEFAULT_PARAMS = {
     "age_weight": 0.0,
     "lefty_weight": 0.0,
     "serve_matchup_weight": 0.0,
+    "grass_serve_weight": 20.0,  # the one rule on by default: big servers on grass (see top)
     # Points-won ratings (changes the RATINGS themselves, see match_result). 0 = off.
     "margin_weight": 0.0,
     "margin_source": "points",   # "points" (games when point stats are missing) or "games" only
@@ -237,8 +244,12 @@ def serve_clash(ace_a, ret_b):
 
 
 def rule_adjustment(p, form_a, form_b, h2h_sum, h2h_n, tired_a, tired_b, age_a, age_b,
-                    hand_a="U", hand_b="U", ace_a=np.nan, ret_a=np.nan, ace_b=np.nan, ret_b=np.nan):
+                    hand_a="U", hand_b="U", ace_a=np.nan, ret_a=np.nan, ace_b=np.nan, ret_b=np.nan,
+                    surface=None):
     """Extra Elo points for player A from the switchable rules (0 if all are off)."""
+    # Big server on grass: ace-rate edge in standard deviations, grass only, unknown stats -> 0.
+    on_grass = np.asarray(surface) == "Grass"
+    ace_edge = np.nan_to_num((np.asarray(ace_a, float) - np.asarray(ace_b, float)) / ACE_SD) * on_grass
     age_gap = np.nan_to_num(np.clip(age_a, AGE_MIN, AGE_MAX) - np.clip(age_b, AGE_MIN, AGE_MAX))  # unknown age -> 0
     hand_a, hand_b = np.asarray(hand_a), np.asarray(hand_b)
     lefty = ((hand_a == "L") & (hand_b == "R")).astype(float) - ((hand_a == "R") & (hand_b == "L"))
@@ -247,7 +258,8 @@ def rule_adjustment(p, form_a, form_b, h2h_sum, h2h_n, tired_a, tired_b, age_a, 
             + p.get("form_weight", 0.0) * (form_a - form_b)
             - p.get("age_weight", 0.0) * age_gap
             + p.get("h2h_weight", 0.0) * h2h_sum / (h2h_n + H2H_SHRINK)
-            - p.get("fatigue_penalty", 0.0) * (tired_a - tired_b))
+            - p.get("fatigue_penalty", 0.0) * (tired_a - tired_b)
+            + p.get("grass_serve_weight", 0.0) * ace_edge)
 
 
 def apply_rules(preds, params):
@@ -260,7 +272,7 @@ def apply_rules(preds, params):
                           preds["h2h_surprise"], preds["h2h_meetings"], tw, tl,
                           preds["winner_age"], preds["loser_age"], preds["winner_hand"], preds["loser_hand"],
                           preds["winner_ace_rate"], preds["winner_return_won"],
-                          preds["loser_ace_rate"], preds["loser_return_won"])
+                          preds["loser_ace_rate"], preds["loser_return_won"], preds["surface"])
     return 1.0 / (1.0 + 10 ** (-(preds["elo_gap"] + adj) / 400.0))
 
 

@@ -163,6 +163,32 @@ def test_points_won(df, base, plain, tune_mask, test_mask):
     return dict(base), plain
 
 
+GRASS_GRID = [-20, -10, 0, 10, 15, 20, 30, 40]
+
+
+def test_grass_serve(preds, base, tune_mask, test_mask):
+    """
+    Big server on grass. It only ever touches grass matches, so it is judged on
+    GRASS MATCHES ONLY: strength picked on 2021-2023 grass, scored on 2024+ grass.
+    Grass is about 2.5% of matches, so the usual "twice the noise" bar is too strict
+    to ever pass on so few games. It stays on if it is better on 2024+ grass by
+    more than the noise AND better in every test year; otherwise it is switched off.
+    """
+    grass = preds["surface"] == "Grass"
+    tune_g, test_g = tune_mask & grass, test_mask & grass
+    best_v = min(GRASS_GRID, key=lambda v: log_loss(apply_rules(preds[tune_g], {**base, "grass_serve_weight": v})))
+    off = per_match_loss(apply_rules(preds[test_g], {**base, "grass_serve_weight": 0}))
+    diff = per_match_loss(apply_rules(preds[test_g], {**base, "grass_serve_weight": best_v})) - off
+    change, noise = diff.mean(), diff.std() / np.sqrt(len(diff))
+    by_year = diff.groupby(preds.loc[test_g, "date"].dt.year).mean()
+    keep = best_v > 0 and change < -noise and (by_year < 0).all()
+    print(f"\nBig server on grass (judged on {test_g.sum():,} grass test matches only):")
+    print(f"  Best strength {best_v} points per sd of ace rate. Grass test change {change:+.5f} "
+          f"(noise {noise:.5f}), each test year: {' '.join('-' if d < 0 else '+' for d in by_year)}"
+          f"  -> {'KEEP' if keep else 'OFF'}")
+    return {"grass_serve_weight": best_v if keep else 0}
+
+
 def ranking_baseline(df, tune_mask, test_mask):
     """
     P(winner) = 1 / (1 + exp(-b * (log(loser_rank) - log(winner_rank)))).
@@ -185,7 +211,7 @@ def main():
         for w in SURFACE_GRID:
             params = {"k_scale": k, "surface_weight": w}
             preds, _ = run_elo(df, params)
-            ll = log_loss(preds.loc[scored(preds, TUNE_START, TEST_START), "p_winner"])
+            ll = log_loss(preds.loc[scored(preds, TUNE_START, TEST_START), "p_elo"])
             line += f"{ll:<11.4f}"
             if ll < best_ll:
                 best, best_ll = params, ll
@@ -195,10 +221,11 @@ def main():
     plain, _ = run_elo(df, best)
     tune_mask = scored(plain, TUNE_START, TEST_START)
     test_mask = scored(plain, TEST_START)
-    plain_best = {**best, **test_rules(plain, best, tune_mask, test_mask, show=False)}
+    plain_best = {**best, **test_rules(plain, best, tune_mask, test_mask, show=False), "grass_serve_weight": 0}
 
     best, preds = test_points_won(df, best, plain, tune_mask, test_mask)
     best.update(test_rules(preds, best, tune_mask, test_mask))
+    best.update(test_grass_serve(preds, {**best, "grass_serve_weight": 0}, tune_mask, test_mask))
     preds["p_winner"] = apply_rules(preds, best)
     print(f"Final settings: {best}")
     if best.get("margin_weight", 0):

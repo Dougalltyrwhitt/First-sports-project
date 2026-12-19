@@ -159,8 +159,11 @@ def main():
     adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n,
                                 float(args.tired_a), float(args.tired_b),
                                 nan if age_a is None else age_a, nan if age_b is None else age_b,
-                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b))
+                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, surface))
     p_a = win_probability(ra + adj, rb)
+    grass_adj = float(rule_adjustment({"grass_serve_weight": params.get("grass_serve_weight", 0.0)},
+                                      0.0, 0.0, 0.0, 0, 0.0, 0.0, nan, nan, ace_a=ace_a, ace_b=ace_b,
+                                      surface=surface))
 
     print(f"\n{a.name}  vs  {b.name}  on {surface}")
     for pl, r, age in ((a, ra, age_a), (b, rb, age_b)):
@@ -170,6 +173,10 @@ def main():
     print(f"  Head to head: {a.name} {h2h_wins}-{h2h_n - h2h_wins} {b.name} (completed matches in the data).  "
           f"Hands: {a.hand} v {b.hand}.")
     print(f"  Extra rules move {a.name} by {adj:+.0f} rating points.")
+    if surface == "Grass":
+        fmt = lambda x: "no stats" if x != x else f"{x:.1%}"
+        print(f"  Big server on grass: ace rates {fmt(ace_a)} v {fmt(ace_b)} (last 30 matches with stats), "
+              f"worth {grass_adj:+.0f} of those points to {a.name}.")
     print(f"\nModel: {a.name} {p_a:.1%} (fair odds {fair_odds(p_a):.2f})   "
           f"{b.name} {1 - p_a:.1%} (fair odds {fair_odds(1 - p_a):.2f})")
 

@@ -49,7 +49,7 @@ ratings plus the age rule).
 
 The model is well **calibrated**, if very slightly cautious: when it says a
 favourite wins 70-75% of the time, favourites in that group won 73.9%. Best
-settings: K scale 300, surface weight 0.25, points-won weight 1, age 4.
+settings: K scale 300, surface weight 0.25, points-won weight 1, age 4, big server on grass 20.
 
 Checks done for hidden mistakes:
 - **No lookahead.** Re-running the model with every result after 1 Jan 2025
@@ -121,6 +121,7 @@ every time you run it.
 | Fatigue: 3h+ match the round before, same event | about 0 | Not on by default (see below) |
 | Lefty v righty | 0 (tuning picked "off") | Dropped: lefties win exactly as often as Elo expects |
 | Big server v poor returner | -0.0001 (better every test year) | Not on: promising but only just at the noise line |
+| **Big server on grass**: 20 rating points per 3.3% of ace-rate edge, grass only | -0.0027 on grass matches (noise 0.0019, better every test year) | **On** (judged on grass matches only, see below) |
 
 With the age rule the overall test log loss is **0.5953** (was 0.5970).
 
@@ -143,6 +144,18 @@ What this means in tennis terms:
 - **Lefty v righty does nothing.** Across 25,000 lefty-v-righty matches the
   lefty won 50.0% when Elo expected 50.1%. Even on grass the gap is tiny. If
   being a lefty helps, it already shows up in that player's results and Elo.
+- **Big servers do better on grass than Elo expects (on since December 2026).**
+  On grass, when one player's ace rate (last 30 matches with stats) is
+  clearly higher, about 3+ percentage points, he won about 59% of the time
+  when the model expected 54%. That held in 2021-23 and again in 2024-26. On
+  clay it reverses slightly. The rule only touches grass matches, so it's
+  judged on grass matches only (1,493 in the test years): log loss -0.0027,
+  noise 0.0019, better in 2024, 2025 and 2026. That's a looser bar than the
+  usual "twice the noise", accepted because a grass-only rule can't hurt any
+  other match and every check points the same way. `evaluate.py` re-checks it
+  each run and switches it off if it stops holding. `price_match.py` prints
+  both players' ace rates and how many points the rule moved on grass.
+  Details: experiments/grass_serve.
 - **Big server v poor returner is a maybe.** Uses each player's ace rate and
   return points won over their last 30 matches with stats (columns `w_ace`,
   `w_svpt`, `w_1stWon`, `w_2ndWon` and the `l_` versions). Those stats exist

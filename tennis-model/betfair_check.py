@@ -433,7 +433,7 @@ def price_with_model(bf, df, params):
         nan = float("nan")
         adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n, 0.0, 0.0,
                                     nan if age_a is None else age_a, nan if age_b is None else age_b,
-                                    a.hand, b.hand, ace_a, ret_a, ace_b, ret_b))
+                                    a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, s))
         out[i] = (win_probability(a.blended(s, w) + adj, b.blended(s, w)), a.matches, b.matches,
                   a.last_date, b.last_date)
 
