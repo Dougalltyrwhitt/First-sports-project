@@ -8,8 +8,10 @@ Set up once:
 Then leave this running in a Terminal window:
     python auto_log.py
 
-And whenever you want to know how it's going:
-    python auto_log.py --report
+It prints each new PAPER bet as it finds it, with a Mac pop-up. In a second window:
+    python auto_log.py --bets        # paper bets on matches that haven't started
+    python auto_log.py --report      # how both models are doing
+    python auto_log.py --test-alert  # check the pop-up works
 
 What it does every 10 minutes
 -----------------------------
@@ -525,6 +527,91 @@ def find_row(rows, item):
     return [r for r in rows if r["event_id"] in ids]
 
 
+def best_aces(rows):
+    """At most one aces bet per match, at the bookie with the best value: event_id -> (value, row, over?, odds)."""
+    best = {}
+    for r in rows:
+        if r["bet_on"]:
+            over = r["bet_on"] == "over"
+            p, odds = num(r["model_p_over"]), num(r["odds_over" if over else "odds_under"])
+            value = (p if over else 1 - p) * odds
+            if r["event_id"] not in best or value > best[r["event_id"]][0]:
+                best[r["event_id"]] = (value, r, over, odds)
+    return best
+
+
+def describe_bets(matches, aces):
+    """[(start, headline, details)] for the paper bets in these rows, soonest match first."""
+    bets = []
+    for r in matches:
+        if r["bet_on"]:
+            side = r["bet_on"].lower()
+            p = num(r["model_p_a"]) if side == "a" else 1 - num(r["model_p_a"])
+            odds, betfair = num(r[f"odds_{side}"]), num(r[f"betfair_{side}"])
+            least = max((1 + MATCH_MIN_EV) / p, betfair)
+            bets.append((r, f"{r[f'player_{side}']} to win", r[f"bookie_{side}"], odds, p, p * odds - 1, least,
+                         f"Betfair was {betfair:.2f}."))
+    for _, r, over, odds in best_aces(aces).values():
+        mu, spread, line = num(r["model_average"]), num(r["model_spread"]), num(r["line"])
+        win, lose = float(prob_over(mu, spread, line)), float(prob_under(mu, spread, line))
+        if not over:
+            win, lose = lose, win
+        bets.append((r, f"{'Over' if over else 'Under'} {line:g} total aces", r["bookie"], odds, win / (win + lose),
+                     win * (odds - 1) - lose, 1 + (MIN_EDGE + lose) / win, f"Model average {mu:.1f} aces."))
+    out = []
+    for r, pick, book, odds, p, ev, least, note in bets:
+        start = parse_time(r["start_utc"])
+        local = start.astimezone().strftime("%a %d %b, %I:%M %p").replace(", 0", ", ")   # this Mac's time zone
+        where = book if book in AU_BOOKS else f"{book} (not an Australian bookie)"
+        least = math.ceil(least * 100 - 1e-9) / 100
+        out.append((start, f"{pick} @ {odds:.2f}, {book}",
+                    f"  PAPER BET: {pick}\n"
+                    f"    {r['player_a']} v {r['player_b']}, {r['tournament']}. Starts {local} (your time)\n"
+                    f"    {where}: {odds:.2f} when logged. Only a bet at {least:.2f} or better.\n"
+                    f"    Model chance {p:.0%}, EV {ev:+.0%}. {note}"))
+    return sorted(out, key=lambda b: b[0])
+
+
+def pop_up(title, text):
+    """Mac notification. Never stops the logger if it doesn't work."""
+    if sys.platform != "darwin":
+        return
+    script = ["on run argv", 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"',
+              "end run"]
+    try:
+        subprocess.run(["osascript"] + [x for line in script for x in ("-e", line)] + [title, text], timeout=20,
+                       check=False, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def announce(matches, aces):
+    bets = describe_bets(matches, aces)
+    if not bets:
+        return
+    print(f"\n*** {len(bets)} NEW PAPER BET{'S' if len(bets) > 1 else ''} (no proven edge yet) ***")
+    for _, _, details in bets:
+        print(details)
+    print(flush=True)
+    if len(bets) <= 3:
+        for _, headline, _ in bets:
+            pop_up("New paper bet", headline)
+    else:
+        pop_up(f"{len(bets)} new paper bets", "See the Terminal window, or run auto_log.py --bets")
+
+
+def show_bets():
+    now = now_utc()
+    matches, aces = ([r for r in read_rows(path) if parse_time(r["start_utc"]) > now] for path in (MATCH_LOG, ACES_LOG))
+    bets = describe_bets(matches, aces)
+    print(f"{len(bets)} paper bets on matches that haven't started ({len({r['event_id'] for r in matches + aces})} "
+          "upcoming matches logged so far)\n")
+    for _, _, details in bets:
+        print(details + "\n")
+    if bets:
+        print("These are the odds when each match was logged, so check the price now. There's no proven edge yet.")
+
+
 def one_pass(key, models):
     """Everything that happens every 10 minutes."""
     board = get_board(key)
@@ -533,6 +620,8 @@ def one_pass(key, models):
     fixes = {normalise(r["feed_name"]): r["data_name"] for r in read_rows(NAMES)}
     skipped = {r["event_id"]: r for r in read_rows(SKIPPED)}
     added = [0, 0]
+    old_matches, old_aces = len(matches), len(aces)
+    told = {r["event_id"] for r in aces if r["bet_on"]}   # one aces alert per match, even if more bookies join in
 
     for eid, item in board.items():
         hours = (parse_time(item["event"]["commence_time"]) - now_utc()).total_seconds() / 3600
@@ -583,6 +672,7 @@ def one_pass(key, models):
     print(f"{dt.datetime.now():%a %H:%M}  {len(board)} upcoming matches with odds. Logged {added[0]} new matches and "
           f"{added[1]} aces lines, filled in {settled[0] + settled[1]} results. "
           f"Total so far: {len(matches)} matches, {len(aces)} aces lines.", flush=True)
+    announce(matches[old_matches:], [r for r in aces[old_aces:] if r["event_id"] not in told])
 
 
 def run_forever(key, once=False):
@@ -756,14 +846,7 @@ def report():
         s = np.array([np.mean(v, axis=0) for v in scores.values()])
         print(f"  Accuracy on {len(s)} matches (log loss, lower is better): model {s[:, 0].mean():.4f}, "
               f"bookies {s[:, 1].mean():.4f}")
-    by_match = {}
-    for r in rows:
-        if r["bet_on"]:   # one bet per match: the bookie with the best value
-            over = r["bet_on"] == "over"
-            p, odds = num(r["model_p_over"]), num(r["odds_over" if over else "odds_under"])
-            value = (p if over else 1 - p) * odds
-            if r["event_id"] not in by_match or value > by_match[r["event_id"]][0]:
-                by_match[r["event_id"]] = (value, r, over, odds)
+    by_match = best_aces(rows)
     print(f"  Paper bets: {len(by_match)} (at most one per match)")
     clv, profit = [], []
     for _, r, over, odds in by_match.values():
@@ -796,8 +879,16 @@ def main():
     ap.add_argument("--check", action="store_true", help="show which bookies and matches the key can see")
     ap.add_argument("--once", action="store_true", help="do one check, then stop")
     ap.add_argument("--report", action="store_true", help="how both models are doing")
+    ap.add_argument("--bets", action="store_true", help="list paper bets on matches that haven't started")
+    ap.add_argument("--test-alert", action="store_true", help="show a test pop-up")
     args = ap.parse_args()
-    if args.setup:
+    if args.bets:
+        show_bets()
+    elif args.test_alert:
+        pop_up("New paper bet", "This is only a test")
+        print("Sent a test pop-up. If nothing appeared, open System Settings > Notifications, allow Script Editor (or "
+              "Terminal), and check Focus is off. Bets always show in this window either way.")
+    elif args.setup:
         setup()
     elif args.check:
         check(read_key())

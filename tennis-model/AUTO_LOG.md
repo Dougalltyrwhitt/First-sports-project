@@ -22,8 +22,13 @@ The key is saved in your home folder (`~/.propline_key`), not in the project. Do
 
 ```
 python auto_log.py               # leave this window open
-python auto_log.py --report      # in a second window, whenever you like
+python auto_log.py --bets        # in a second window: paper bets on matches that haven't started
+python auto_log.py --report      # how both models are doing
+python auto_log.py --test-alert  # check the Mac pop-up works
 ```
+
+Each new paper bet is printed when it's found, with a pop-up. It's judged once, when the match is logged, so check the
+price is still at least the "or better" number. They're paper bets: neither model has a proven edge yet.
 
 Keep the Mac plugged in with the lid open. Stopping and restarting is safe.
 
