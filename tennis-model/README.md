@@ -10,6 +10,8 @@ are the lesson.
 
 There's also a separate **total aces** model (over/under): see [ACES.md](ACES.md).
 
+There's a **total games** model too, still being tested: see [GAMES.md](GAMES.md).
+
 `auto_log.py` logs odds, closing odds and results for both models by itself: see [AUTO_LOG.md](AUTO_LOG.md).
 
 ---
