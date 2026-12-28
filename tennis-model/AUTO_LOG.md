@@ -32,7 +32,7 @@ Keep the Mac plugged in with the lid open. Stopping and restarting is safe.
 | | Match winner | Total aces |
 |---|---|---|
 | File | `tracking/auto_matches.csv` | `tracking/auto_aces.csv` |
-| Matches | ATP and Challenger singles | Same, when a bookie has a total aces line |
+| Matches | ATP, Challenger and men's United Cup singles | Same, when a bookie has a total aces line |
 | Price taken | Best of the Australian bookies in the feed, about 24 hours out | Each bookie's main line, when first seen inside 26 hours |
 | Would it be a bet? | EV over 10%, both 33 or under, 30+ rated matches, no Slams or Masters, bookie pays at least Betfair's price, not 3+ behind head to head | EV over 3%, model and bookie within 10 points, 10+ matches with ace stats each |
 | Closing price | Betfair, and Pinnacle as backup | Same bookie's last line |
@@ -59,3 +59,5 @@ feed_name,data_name
 Some Player,His Name In The Data
 Brand New Challenger,hard
 ```
+
+The United Cup is played in two cities, but the results data treats it as one event, so both get the same court speed.

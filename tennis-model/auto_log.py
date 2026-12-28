@@ -13,8 +13,8 @@ And whenever you want to know how it's going:
 
 What it does every 10 minutes
 -----------------------------
-1. Asks PropLine (prop-line.com) for ATP and Challenger singles odds: match winner
-   and total aces.
+1. Asks PropLine (prop-line.com) for ATP, Challenger and men's United Cup singles odds:
+   match winner and total aces.
 2. When a match is about 24 hours away, prices it with your models and adds a row to
    tracking/auto_matches.csv, plus one row per bookie with an aces line to
    tracking/auto_aces.csv. EVERY match is logged, and bet_on says whether your rules
@@ -79,7 +79,7 @@ SNAPSHOTS = os.path.join(TRACKING, "snapshots")
 
 AU_BOOKS = ["betr_au", "palmerbet", "tab_au", "ladbrokes_au", "playup"]   # bookies you could bet with
 SHARP = ["betfair_ex", "pinnacle"]        # what we compare with
-TOURS = {"ATP", "Challenger"}
+TOURS = {"ATP", "Challenger"}             # plus the United Cup, which the feed files under "Team"
 EVERY_MINUTES = 10                        # 2 requests each time = 288 a day; the free plan allows 1,000
 RESULTS_EVERY_HOURS = 6
 LOG_WITHIN_HOURS = 26                     # price a match once it's this close ("about 24 hours out")
@@ -178,11 +178,19 @@ def fetch(key, market, books=None):
     return r.json()
 
 
+UNNAMED = "no tournament named yet"
+
+
+def is_united_cup(name):
+    return "united cup" in normalise(name)
+
+
 def why_not(event):
-    """Why a match isn't logged, or "" if it is: we want ATP and Challenger singles that haven't started."""
-    start = parse_time(event.get("commence_time"))
-    if event.get("tour") not in TOURS:
-        return "not ATP or Challenger"
+    """Why a match isn't logged, or "" if it is: we want ATP, Challenger and United Cup singles that haven't
+    started. United Cup women get this far too: Models.price() drops them, because the feed doesn't say who's who."""
+    tour, start = event.get("tour"), parse_time(event.get("commence_time"))
+    if tour and tour not in TOURS and not (tour == "Team" and is_united_cup(event.get("tournament"))):
+        return "not ATP, Challenger or United Cup"
     if event.get("is_outright") or not event.get("home_team") or not event.get("away_team"):
         return "tournament winner odds, not a match"
     if event.get("doubles") or "/" in event["home_team"]:
@@ -191,7 +199,7 @@ def why_not(event):
         return "no start time"
     if event.get("live") or start <= now_utc():
         return "already started"
-    return ""
+    return "" if tour else UNNAMED
 
 
 def wanted(event):
@@ -251,7 +259,7 @@ def get_board(key):
     for market, books, reader, slot in (("h2h", AU_BOOKS + SHARP, winner_prices, "winner"),
                                         ("total_aces", None, ace_lines, "aces")):
         for e in fetch(key, market, books):
-            if wanted(e):
+            if why_not(e) in ("", UNNAMED):   # unnamed ones are kept in case a bookie names them later
                 item = board.setdefault(str(e["id"]), {"event": e, "winner": {}, "aces": {}})
                 item[slot] = reader(e)
     return board
@@ -271,10 +279,11 @@ def save_snapshot(board):
 
 # ---------------------------------------------------------------- matching names, pricing
 
-def meetings(df, a, b, start):
+def meetings(df, a, b, start, place):
     """These two players' matches at tournaments that began in the 3 weeks before start, oldest first."""
     day = pd.Timestamp(start.date())
-    recent = df[(df["date"] >= day - pd.Timedelta(days=21)) & (df["date"] <= day + pd.Timedelta(days=2))]
+    late = 7 if is_united_cup(place) else 2   # the data dates the United Cup up to a few days after it starts
+    recent = df[(df["date"] >= day - pd.Timedelta(days=21)) & (df["date"] <= day + pd.Timedelta(days=late))]
     return recent[((recent["winner_id"] == a) & (recent["loser_id"] == b))
                   | ((recent["winner_id"] == b) & (recent["loser_id"] == a))]
 
@@ -366,17 +375,20 @@ class Models:
         return min(choices)[3:] if choices else None
 
     def price(self, item, fixes):
-        """Everything the log needs about one match, or a string saying why it was skipped."""
+        """Everything the log needs about one match, or a string saying why it was skipped.
+        None means it isn't a match we want at all."""
         e = item["event"]
         start = parse_time(e["commence_time"])
-        if not e.get("tournament"):
-            return "the feed didn't name the tournament"
+        a, why_a = self.player(e["home_team"], fixes)
+        b, why_b = self.player(e["away_team"], fixes)
+        if not e.get("tour") and (why_a or why_b) or e.get("tour") == "Team" and why_a and why_b:
+            return None   # women, countries or small events: nothing to look into
+        if not e.get("tour") or not e.get("tournament"):
+            return "the feed hasn't named the tournament"
         t = self.tournament(e["tournament"], e["tour"], start, fixes)
         if t is None:
             return f"tournament '{e['tournament']}' not in the results data, so the surface is unknown"
         name, surface, level = t
-        a, why_a = self.player(e["home_team"], fixes)
-        b, why_b = self.player(e["away_team"], fixes)
         if why_a or why_b:
             return "; ".join(w for w in (why_a, why_b) if w)
         if a is b:
@@ -384,7 +396,7 @@ class Models:
         speed, _ = choose_speed(self.df, SimpleNamespace(speed=None, tournament=name), surface, self.speeds)
         p_a, _ = chance_a_wins(self.players, self.params, a, b, surface, speed, start.date())
         return {"a": a, "b": b, "id_a": int(b_id(self.players, a)), "id_b": int(b_id(self.players, b)),
-                "met": len(meetings(self.df, b_id(self.players, a), b_id(self.players, b), start)),
+                "met": len(meetings(self.df, b_id(self.players, a), b_id(self.players, b), start, name)),
                 "tournament": name, "surface": surface, "level": level, "speed": speed, "p_a": float(p_a),
                 "start": start, "best_of": 5 if level == "Grand Slam" and not e.get("qualifying") else 3}
 
@@ -482,7 +494,7 @@ def settle(rows, kind, df):
         if row.get(column) or start > now:
             continue
         a = int(row["id_a"])
-        m = meetings(df, a, int(row["id_b"]), start)
+        m = meetings(df, a, int(row["id_b"]), start, row["court"])
         # Only a meeting that wasn't in the data when we logged this one, at the same place. They can meet two
         # weeks running, and the same city often hosts two events back to back ("Bengaluru 2", "Bengaluru 3").
         m = m.iloc[int(row["met_lately"]):]
@@ -532,7 +544,9 @@ def one_pass(key, models):
             need_aces = [b for b in item["aces"] if models.ace_model and b not in {r["bookie"] for r in my_aces}]
             if need_winner or need_aces:
                 x = models.price(item, fixes)
-                if isinstance(x, str):
+                if x is None:
+                    pass
+                elif isinstance(x, str):
                     e = item["event"]
                     skipped[eid] = {"event_id": eid, "start_utc": stamp(parse_time(e["commence_time"])),
                                     "tournament": e.get("tournament"), "player_a": e["home_team"],
@@ -637,7 +651,7 @@ def check(key):
                   + ", ".join(sorted(str(b.get("key")) for b in e.get("bookmakers") or [])[:8]))
     for label, events, reader in (("MATCH WINNER, bookies we use", h2h, winner_prices), ("TOTAL ACES", aces, ace_lines)):
         good = [e for e in events if wanted(e)]
-        print(f"\n{label}: {len(events)} tennis events in the feed, {len(good)} are ATP or Challenger singles "
+        print(f"\n{label}: {len(events)} tennis events in the feed, {len(good)} are ATP, Challenger or United Cup singles "
               "that haven't started")
         count = {}
         for e in good:
