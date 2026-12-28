@@ -60,6 +60,19 @@ def this_event(df, tournament, surface, profiles):
     return math.log((aces + prior) / (expected + prior)), int(aces), last["court_speed"]
 
 
+def predict_aces(model, players, profiles, a, b, surface, best_of, speed, event):
+    """(average aces, spread) for one match. Used by main() below and by auto_log.py."""
+    prior, sprior = SETTINGS["prior"], SETTINGS["surface_prior"]
+    pa, pb = profiles[b_id(players, a)], profiles[b_id(players, b)]
+    server, returner = features_row(pa.serve(prior), pb.serve(prior), pa.allow(prior), pb.allow(prior),
+                                    pa.on_surface(surface, sprior), pb.on_surface(surface, sprior))
+    w = ELO_PARAMS["surface_weight"]
+    row = pd.DataFrame([{"surface": surface, "best_of": best_of, "court_speed": speed, "log_server": server,
+                         "log_returner": returner, "log_event": event, "hold": pa.hold() + pb.hold() - 2 * AVG_HOLD,
+                         "gap": abs(a.blended(surface, w) - b.blended(surface, w)) / 400.0}])
+    return tuple(float(v[0]) for v in predict(model, row))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("player_a")
@@ -108,13 +121,7 @@ def main():
         speed = speed_before   # this event's own aces are counted separately, so don't count them twice
 
     prior, sprior = SETTINGS["prior"], SETTINGS["surface_prior"]
-    server, returner = features_row(pa.serve(prior), pb.serve(prior), pa.allow(prior), pb.allow(prior),
-                                    pa.on_surface(surface, sprior), pb.on_surface(surface, sprior))
-    w = ELO_PARAMS["surface_weight"]
-    row = pd.DataFrame([{"surface": surface, "best_of": args.best_of, "court_speed": speed, "log_server": server,
-                         "log_returner": returner, "log_event": event, "hold": pa.hold() + pb.hold() - 2 * AVG_HOLD,
-                         "gap": abs(a.blended(surface, w) - b.blended(surface, w)) / 400.0}])
-    mu, r = (float(v[0]) for v in predict(model, row))
+    mu, r = predict_aces(model, players, profiles, a, b, surface, args.best_of, speed, event)
 
     print(f"\n{a.name}  vs  {b.name}  on {surface}, best of {args.best_of}")
     for pl, p in ((a, pa), (b, pb)):
