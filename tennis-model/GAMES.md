@@ -7,6 +7,7 @@ betting it yet.
 ```
 python games_evaluate.py     # tests the model (about a minute), saves outputs/games_model.json
 python count_markets.py      # counts the market types in the Betfair file, and how usable total games is
+python games_market_check.py   # model v Betfair's prices, from the file count_markets.py saves
 ```
 
 ## How it works
@@ -46,9 +47,32 @@ Whether a match goes two sets or three moves the total a lot, and that's mostly 
 Checked for hidden mistakes: the paper calculation agrees with matches simulated point by point; deleting everything
 after June 2024 leaves earlier inputs identical; changing a match's own score doesn't move its own inputs.
 
+## Against Betfair's price near the start
+
+`games_market_check.py`, on 3,057 ATP matches, 31 December 2024 to 23 May 2026, one line per match, using the last
+trades before the start (Challenger total games never traded in this file).
+
+| | Last 12 hours (3,057 matches) | Last hour (2,124) |
+|---|---:|---:|
+| Betfair log loss | 0.6909 | 0.6886 |
+| Model log loss | 0.6881 | 0.6827 |
+| Model minus Betfair | -0.0029, noise 0.0024 | -0.0058, noise 0.0030 |
+| Always under, after commission | +2.9%, noise 1.8% | +3.3%, noise 2.2% |
+| Model's bets, EV over 3% | +6.1%, noise 2.2% | +9.1%, noise 2.7% |
+| ...only where that side really traded | +4.5%, noise 3.2% | +7.4%, noise 4.1% |
+
+**Promising, not proven.** The model is about as accurate as these prices, and mixing it in helps a little. But:
+
+- About 24 hours out, prices did not move toward the model (473 matches). CLV was -2.9% after commission, about the
+  same as fake models.
+- Part of the profit is just that overs were too short; betting every under made money too.
+- It's mostly best-of-5 matches and 2025. In 2026, bets on a side that really traded returned -1.2% (noise 5.2%).
+- The file has no amounts. Many of these prices could have been for a few dollars, and may not have been available.
+- A bookie's line isn't Betfair's thin market, so this says nothing direct about bookies.
+
 ## What this does NOT show
 
-- **Whether it beats a bookie.** There are no total games odds here. A bookie's line already allows for the gap
+- **Whether it beats a bookie.** There are no bookie total games odds here. A bookie's line already allows for the gap
   between the players, so the bar is higher than the simple averages above.
 - **Best-of-5 matches ran longer than the model said** (37.2 games v 36.5; over won 53.5% at its middle line), so be
   careful with unders there.
