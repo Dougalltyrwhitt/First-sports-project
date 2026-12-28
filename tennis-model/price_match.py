@@ -17,6 +17,15 @@ Hard no-bet rules (the price is still shown, but no stake is suggested):
   * the model says bet on a player who is H2H_ALERT (3) or more meetings
     behind in their head to head with this opponent (0-3, 1-4, 0-5...).
 
+COURT SPEED: add --tournament so the price allows for how fast that court is:
+    python price_match.py "Player One" "Player Two" hard --tournament "Canberra" --odds 1.85 1.95
+Use the city as it appears in the data ("Canberra", not "Canberra International").
+The speed comes from past aces there (see court_speed.py). If the tournament isn't
+in the data on that surface, the script says so, suggests close names, and uses a
+typical court for the surface. If you know better than the data (new courts, moved
+indoors), set it yourself: --speed 120 (100 = average court, 130 = very fast hard,
+75 = typical clay). This only matters once evaluate.py has switched court speed on.
+
 If a player played a 3-hour+ match yesterday, add --tired-a or --tired-b
 (the data has no match-day dates, so you have to tell the script yourself).
 This only changes the price if evaluate.py found the fatigue rule worth keeping.
@@ -34,10 +43,12 @@ import argparse
 import csv
 import datetime as dt
 import difflib
+import math
 import os
 import re
 import unicodedata
 
+from court_speed import court_speeds, find_court, index
 from betting_math import expected_value, fair_odds, kelly_stake, remove_margin
 from update_results import update_if_old
 from elo_model import DEFAULT_PARAMS, HERE, load_matches, load_params, rule_adjustment, run_elo, win_probability
@@ -110,6 +121,25 @@ def find_player(players, name):
     return None, "\n".join(lines)
 
 
+def choose_speed(df, args, surface):
+    """(log court speed, where it came from) for the match being priced."""
+    if args.speed is not None:
+        return math.log(args.speed / 100), "the speed you set."
+    _, courts, surfaces = court_speeds(df)
+    typical = surfaces[surface]
+    if not args.tournament:
+        return typical, f"a typical {surface.lower()} court. Add --tournament to use the real one."
+    key, close = find_court(courts, args.tournament, surface)
+    if key is None:
+        hint = f" Close names: {', '.join(c.title() for c in close)}." if close else ""
+        return typical, (f"'{args.tournament}' isn't in the data on {surface.lower()}, so this is a typical "
+                         f"{surface.lower()} court.{hint}")
+    speed, expected, matches = courts[key]
+    thin = " Not much history, so it's pulled toward the surface average." if expected < 100 else ""
+    return speed, (f"{key[0].title()}, from {matches} past matches with stats "
+                   f"(typical {surface.lower()} court: {index(typical):.0f}).{thin}")
+
+
 def b_id(players, target):
     """The player id of a Player object (head to head is stored by opponent id)."""
     return next(pid for pid, pl in players.items() if pl is target)
@@ -123,12 +153,16 @@ def main():
     ap.add_argument("--odds", nargs=2, type=float, metavar=("ODDS_A", "ODDS_B"))
     ap.add_argument("--bookie", default="")
     ap.add_argument("--event", default="", help="e.g. 'Challenger Canberra R16'")
+    ap.add_argument("--tournament", default="", help="city, e.g. 'Canberra': prices in how fast that court is")
+    ap.add_argument("--speed", type=float, help="set the court speed yourself (100 = average court)")
     ap.add_argument("--log", action="store_true", help="add this match to tracking/paper_bets.csv")
     ap.add_argument("--tired-a", action="store_true", help="player A played a 3h+ match yesterday")
     ap.add_argument("--tired-b", action="store_true", help="player B played a 3h+ match yesterday")
     ap.add_argument("--no-update", action="store_true",
                     help="don't fetch new results first (by default it does, if the last update is 12h+ old)")
     args = ap.parse_args()
+    if args.speed is not None and not 30 <= args.speed <= 250:
+        raise SystemExit("--speed should be between 30 and 250 (100 = average court, 130 = very fast hard court).")
 
     if not args.no_update:
         update_if_old()
@@ -151,6 +185,8 @@ def main():
     h2h_sum, h2h_n, h2h_wins = a.h2h.get(b_id(players, b), [0.0, 0, 0])
     ace_a, ret_a = a.serve_profile()
     ace_b, ret_b = b.serve_profile()
+    speed, speed_note = choose_speed(df, args, surface)
+    pref_a, pref_b = a.speed_pref(speed), b.speed_pref(speed)
     if (args.tired_a or args.tired_b) and not params.get("fatigue_penalty"):
         # The fatigue effect is real but too rare to move evaluate.py's overall score, so it
         # usually isn't switched on there. When YOU know a player is tired, use the measured size.
@@ -159,11 +195,13 @@ def main():
     adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n,
                                 float(args.tired_a), float(args.tired_b),
                                 nan if age_a is None else age_a, nan if age_b is None else age_b,
-                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, surface))
+                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, surface,
+                                speed, pref_a, pref_b))
     p_a = win_probability(ra + adj, rb)
-    grass_adj = float(rule_adjustment({"grass_serve_weight": params.get("grass_serve_weight", 0.0)},
-                                      0.0, 0.0, 0.0, 0, 0.0, 0.0, nan, nan, ace_a=ace_a, ace_b=ace_b,
-                                      surface=surface))
+    # How much of that came from serve and court speed (for the explanation line below).
+    court_rules = {k: params.get(k, 0.0) for k in ("grass_serve_weight", "ace_speed_weight", "speed_pref_weight")}
+    court_adj = float(rule_adjustment(court_rules, 0.0, 0.0, 0.0, 0, 0.0, 0.0, nan, nan, ace_a=ace_a, ace_b=ace_b,
+                                      surface=surface, court_speed=speed, pref_a=pref_a, pref_b=pref_b))
 
     print(f"\n{a.name}  vs  {b.name}  on {surface}")
     for pl, r, age in ((a, ra, age_a), (b, rb, age_b)):
@@ -173,10 +211,14 @@ def main():
     print(f"  Head to head: {a.name} {h2h_wins}-{h2h_n - h2h_wins} {b.name} (completed matches in the data).  "
           f"Hands: {a.hand} v {b.hand}.")
     print(f"  Extra rules move {a.name} by {adj:+.0f} rating points.")
-    if surface == "Grass":
+    print(f"  Court speed {index(speed):.0f} (100 = average court): {speed_note}")
+    if court_rules["ace_speed_weight"] or court_rules["speed_pref_weight"] or surface == "Grass":
         fmt = lambda x: "no stats" if x != x else f"{x:.1%}"
-        print(f"  Big server on grass: ace rates {fmt(ace_a)} v {fmt(ace_b)} (last 30 matches with stats), "
-              f"worth {grass_adj:+.0f} of those points to {a.name}.")
+        print(f"    Ace rates {fmt(ace_a)} v {fmt(ace_b)} (last 30 matches with stats). Serve and court speed are "
+              f"worth {court_adj:+.0f} of those points to {a.name}.")
+    if not (court_rules["ace_speed_weight"] or court_rules["speed_pref_weight"]):
+        print("    Court speed is NOT changing this price: it's switched off. Run evaluate.py once to test it "
+              "and switch it on.")
     print(f"\nModel: {a.name} {p_a:.1%} (fair odds {fair_odds(p_a):.2f})   "
           f"{b.name} {1 - p_a:.1%} (fair odds {fair_odds(1 - p_a):.2f})")
 

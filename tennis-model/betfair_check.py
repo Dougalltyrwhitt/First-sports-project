@@ -79,7 +79,7 @@ import unicodedata
 import numpy as np
 import pandas as pd
 
-from elo_model import (DEFAULT_PARAMS, HERE, OUTPUT_DIR, load_matches, load_params, rule_adjustment,
+from elo_model import (DEFAULT_PARAMS, HERE, OUTPUT_DIR, TYPICAL_SPEED, load_matches, load_params, rule_adjustment,
                        run_elo, win_probability)
 from market_check import BLEND_WEIGHTS, blend, bootstrap_interval, clip, per_match_loss
 
@@ -349,13 +349,15 @@ def match_names(bf, df):
 
 
 def results_by_player(df):
-    """player id -> list of (tournament date, opponent id, opponent name, won?, level, surface, est date)."""
+    """player id -> list of (tournament date, opponent id, opponent name, won?, level, surface, est date, court speed)."""
     out = {}
     for r in df[["date", "winner_id", "loser_id", "winner_name", "loser_name", "level", "surface",
-                 "est_date"]].itertuples(index=False):
+                 "est_date", "court_speed"]].itertuples(index=False):
         w, l = int(r.winner_id), int(r.loser_id)
-        out.setdefault(w, []).append((r.date, l, r.loser_name, True, r.level, r.surface, r.est_date))
-        out.setdefault(l, []).append((r.date, w, r.winner_name, False, r.level, r.surface, r.est_date))
+        out.setdefault(w, []).append((r.date, l, r.loser_name, True, r.level, r.surface, r.est_date,
+                                      r.court_speed))
+        out.setdefault(l, []).append((r.date, w, r.winner_name, False, r.level, r.surface, r.est_date,
+                                      r.court_speed))
     return out
 
 
@@ -371,14 +373,14 @@ def estimated_day(df):
 def label_levels(bf, df):
     """Level and surface of each Betfair match, from the results data where possible."""
     games = results_by_player(df)
-    level, surface, data_winner = [], [], []
+    level, surface, data_winner, speed = [], [], [], []
     for r in bf.itertuples():
-        lv, sf, dw = None, "Hard", None
+        lv, sf, dw, sp = None, "Hard", None, TYPICAL_SPEED["Hard"]
         if pd.notna(r.id_a) and pd.notna(r.id_b):
             a, b = int(r.id_a), int(r.id_b)
-            for d, opp, _, won, lev, srf, _est in games.get(a, []):
+            for d, opp, _, won, lev, srf, _est, spd in games.get(a, []):
                 if opp == b and SAME_MATCH_DAYS[0] <= (r.day - d).days <= SAME_MATCH_DAYS[1]:
-                    lv, sf, dw = lev, srf, ("A" if won else "B")
+                    lv, sf, dw, sp = lev, srf, ("A" if won else "B"), spd
             if lv is None:
                 recent = []
                 for pid in (a, b):
@@ -390,7 +392,9 @@ def label_levels(bf, df):
         level.append(lv)
         surface.append(sf)
         data_winner.append(dw)
+        speed.append(sp)
     bf["level"], bf["surface"], bf["data_winner"] = level, surface, data_winner
+    bf["court_speed"] = speed  # known before the tournament began; a typical hard court if unknown
     return bf
 
 
@@ -433,7 +437,8 @@ def price_with_model(bf, df, params):
         nan = float("nan")
         adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n, 0.0, 0.0,
                                     nan if age_a is None else age_a, nan if age_b is None else age_b,
-                                    a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, s))
+                                    a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, s,
+                                    r.court_speed, a.speed_pref(r.court_speed), b.speed_pref(r.court_speed)))
         out[i] = (win_probability(a.blended(s, w) + adj, b.blended(s, w)), a.matches, b.matches,
                   a.last_date, b.last_date)
 

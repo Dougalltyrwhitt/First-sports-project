@@ -91,12 +91,22 @@ points; 0 means "off". evaluate.py tests whether each one earns its place.
                    counted when "above"/"below"), minus the same the other
                    way round. Elo already knows who is better overall; this
                    asks whether this particular style clash adds anything.
-  grass_serve_weight  BIG SERVER ON GRASS (ON by default, 20). On grass only,
+  grass_serve_weight  BIG SERVER ON GRASS (20 unless court speed replaces it). On grass only,
                    points per standard deviation (about 3.3 percentage points)
                    of ace-rate edge over the opponent. Ace rate = last 30
                    matches with stats. On grass, the clearly bigger server won
                    about 59% when Elo expected 54%, in 2021-23 and again in
                    2024-26. Never touches clay or hard-court matches.
+
+  ace_speed_weight  BIG SERVER x COURT SPEED. Points per standard deviation of ace-rate
+                   edge, multiplied by how fast the court is (court_speed.py; log scale,
+                   0 = average court). So the bigger server gains points on fast courts
+                   and LOSES some on slow ones. When this is on it replaces the grass
+                   rule above, because grass is just one kind of fast court.
+  speed_pref_weight  LIKES IT FAST OR SLOW. For each player we fit a line through his
+                   past matches: does he beat expectations by more as courts get faster?
+                   (Pulled strongly toward "no preference" until he has plenty of
+                   matches at different speeds.) The rule moves the price by that line.
 
 Honesty rule: every prediction is made BEFORE the match result is used, so
 each one is a genuine out-of-sample forecast, the same as when you bet.
@@ -109,6 +119,8 @@ from collections import deque
 
 import numpy as np
 import pandas as pd
+
+from court_speed import court_speeds
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
@@ -126,7 +138,9 @@ DEFAULT_PARAMS = {
     "age_weight": 0.0,
     "lefty_weight": 0.0,
     "serve_matchup_weight": 0.0,
-    "grass_serve_weight": 20.0,  # the one rule on by default: big servers on grass (see top)
+    "grass_serve_weight": 20.0,  # on until evaluate.py replaces it with court speed (see top)
+    "ace_speed_weight": 0.0,     # court speed rules: evaluate.py switches them on (and grass off)
+    "speed_pref_weight": 0.0,
     # Points-won ratings (changes the RATINGS themselves, see match_result). 0 = off.
     "margin_weight": 0.0,
     "margin_source": "points",   # "points" (games when point stats are missing) or "games" only
@@ -147,6 +161,10 @@ SERVE_MIN_MATCHES = 10     # ...and at least 10 of them, or the matchup rule sta
 # Spread of players' 30-match averages, measured on 2015-2020 only (so the test years can't leak in).
 ACE_AVG, ACE_SD = 0.063, 0.033       # aces per serve point
 RET_AVG, RET_SD = 0.382, 0.028       # share of return points won
+
+# Court speed. Used when a match's court isn't known: a typical court on that surface (log scale, 2015-2020).
+TYPICAL_SPEED = {"Hard": 0.12, "Clay": -0.29, "Grass": 0.23}
+SPEED_PREF_SHRINK = 20.0   # how strongly a player's speed preference is pulled toward "none"
 
 LEVEL_NAMES = {"G": "Grand Slam", "M": "Masters", "A": "ATP tour", "F": "Tour finals",
                "D": "Davis Cup", "O": "Olympics", "C": "Challenger",
@@ -196,6 +214,7 @@ def load_matches(data_dir=DATA_DIR):
 
     # All matches in a tournament share its start date, so sort by round too.
     df = df.sort_values(["date", "tourney_id", "round_order", "match_num"]).reset_index(drop=True)
+    df["court_speed"] = court_speeds(df)[0]  # how fast this court was, from EARLIER tournaments only
     print(f"Loaded {len(df):,} matches from {df['date'].min():%Y-%m-%d} to {df['date'].max():%Y-%m-%d}")
     return df
 
@@ -212,6 +231,7 @@ class Player:
         self.form = deque(maxlen=FORM_WINDOW)  # recent "surprises" (actual - expected)
         self.h2h = {}              # opponent id -> [sum of surprises vs them, meetings, wins]
         self.serve = deque(maxlen=SERVE_WINDOW)  # (aces, serve points, return points, return points won)
+        self.speed_fit = [0.0, 0.0, 0.0, 0]  # sums for the speed-preference line (see add_speed_result)
         self.last_match = None     # (tourney_id, was it long?, was it long by proxy?)
         self.age_seen = None       # (date, age on that date): used to work out age today
         self.hand = "U"            # L, R or U (unknown)
@@ -222,6 +242,24 @@ class Player:
             return np.nan, np.nan
         aces, svpt, rpt, rwon = (sum(x) for x in zip(*self.serve))
         return aces / svpt, rwon / rpt
+
+    def speed_pref(self, speed):
+        """Elo points this player gains (or loses) on a court this fast, compared with his usual courts."""
+        sxy, sxx, total, n = self.speed_fit
+        if n == 0 or speed != speed:
+            return 0.0
+        return 400 * sxy / (sxx + SPEED_PREF_SHRINK) * (speed - total / n)
+
+    def add_speed_result(self, speed, surprise):
+        """Update the line: surprise (result minus expected) against court speed."""
+        if speed != speed:
+            return
+        f = self.speed_fit
+        f[2] += speed
+        f[3] += 1
+        away = speed - f[2] / f[3]
+        f[0] += surprise * away
+        f[1] += away * away
 
     def form_score(self):
         return sum(self.form) / len(self.form) if self.form else 0.0
@@ -245,11 +283,11 @@ def serve_clash(ace_a, ret_b):
 
 def rule_adjustment(p, form_a, form_b, h2h_sum, h2h_n, tired_a, tired_b, age_a, age_b,
                     hand_a="U", hand_b="U", ace_a=np.nan, ret_a=np.nan, ace_b=np.nan, ret_b=np.nan,
-                    surface=None):
+                    surface=None, court_speed=np.nan, pref_a=0.0, pref_b=0.0):
     """Extra Elo points for player A from the switchable rules (0 if all are off)."""
     # Big server on grass: ace-rate edge in standard deviations, grass only, unknown stats -> 0.
     on_grass = np.asarray(surface) == "Grass"
-    ace_edge = np.nan_to_num((np.asarray(ace_a, float) - np.asarray(ace_b, float)) / ACE_SD) * on_grass
+    ace_edge = np.nan_to_num((np.asarray(ace_a, float) - np.asarray(ace_b, float)) / ACE_SD)
     age_gap = np.nan_to_num(np.clip(age_a, AGE_MIN, AGE_MAX) - np.clip(age_b, AGE_MIN, AGE_MAX))  # unknown age -> 0
     hand_a, hand_b = np.asarray(hand_a), np.asarray(hand_b)
     lefty = ((hand_a == "L") & (hand_b == "R")).astype(float) - ((hand_a == "R") & (hand_b == "L"))
@@ -259,7 +297,9 @@ def rule_adjustment(p, form_a, form_b, h2h_sum, h2h_n, tired_a, tired_b, age_a, 
             - p.get("age_weight", 0.0) * age_gap
             + p.get("h2h_weight", 0.0) * h2h_sum / (h2h_n + H2H_SHRINK)
             - p.get("fatigue_penalty", 0.0) * (tired_a - tired_b)
-            + p.get("grass_serve_weight", 0.0) * ace_edge)
+            + p.get("grass_serve_weight", 0.0) * ace_edge * on_grass
+            + p.get("ace_speed_weight", 0.0) * ace_edge * np.nan_to_num(court_speed)  # unknown court -> 0
+            + p.get("speed_pref_weight", 0.0) * (pref_a - pref_b))
 
 
 def apply_rules(preds, params):
@@ -272,7 +312,8 @@ def apply_rules(preds, params):
                           preds["h2h_surprise"], preds["h2h_meetings"], tw, tl,
                           preds["winner_age"], preds["loser_age"], preds["winner_hand"], preds["loser_hand"],
                           preds["winner_ace_rate"], preds["winner_return_won"],
-                          preds["loser_ace_rate"], preds["loser_return_won"], preds["surface"])
+                          preds["loser_ace_rate"], preds["loser_return_won"], preds["surface"],
+                          preds["court_speed"], preds["winner_speed_pref"], preds["loser_speed_pref"])
     return 1.0 / (1.0 + 10 ** (-(preds["elo_gap"] + adj) / 400.0))
 
 
@@ -346,7 +387,7 @@ def run_elo(df, params=None, hook=None):
                             "winner_form", "loser_form", "h2h_surprise", "h2h_meetings",
                             "winner_tired", "loser_tired", "winner_tired_proxy", "loser_tired_proxy",
                             "h2h_wins", "winner_ace_rate", "winner_return_won",
-                            "loser_ace_rate", "loser_return_won")}
+                            "loser_ace_rate", "loser_return_won", "winner_speed_pref", "loser_speed_pref")}
     for m in df.itertuples(index=False):
         if hook is not None:
             hook(m, players)
@@ -371,6 +412,7 @@ def run_elo(df, params=None, hook=None):
             ace, ret = pl.serve_profile()
             cols[f"{who}_ace_rate"].append(ace)
             cols[f"{who}_return_won"].append(ret)
+            cols[f"{who}_speed_pref"].append(pl.speed_pref(m.court_speed))
         for who, pl in (("winner", a), ("loser", b)):
             cols[f"{who}_tired"].append(is_tired(pl, m.tourney_id, m.best_of, proxy=False))
             cols[f"{who}_tired_proxy"].append(is_tired(pl, m.tourney_id, m.best_of, proxy=True))
@@ -392,6 +434,8 @@ def run_elo(df, params=None, hook=None):
             for pl in (a, b):
                 pl.matches += 1
                 pl.surface_matches[s] = pl.surface_matches.get(s, 0) + 1
+            a.add_speed_result(m.court_speed, result - p_base)
+            b.add_speed_result(m.court_speed, p_base - result)
             # Form and head-to-head remember how surprising this result was.
             surprise = 1 - p_base
             a.form.append(surprise)
