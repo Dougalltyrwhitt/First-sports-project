@@ -8,6 +8,10 @@ tools to compare them with bookie prices and paper-trade before risking money.
 Every script is short and heavily commented. Read them in order: the comments
 are the lesson.
 
+There's also a separate **total aces** model (over/under): see [ACES.md](ACES.md).
+
+`auto_log.py` logs odds, closing odds and results for both models by itself: see [AUTO_LOG.md](AUTO_LOG.md).
+
 ---
 
 ## The honest summary first

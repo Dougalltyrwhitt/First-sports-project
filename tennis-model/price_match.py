@@ -121,11 +121,12 @@ def find_player(players, name):
     return None, "\n".join(lines)
 
 
-def choose_speed(df, args, surface):
-    """(log court speed, where it came from) for the match being priced."""
+def choose_speed(df, args, surface, known=None):
+    """(log court speed, where it came from) for the match being priced.
+    known: court_speeds(df), if it has already been worked out."""
     if args.speed is not None:
         return math.log(args.speed / 100), "the speed you set."
-    _, courts, surfaces = court_speeds(df)
+    _, courts, surfaces = known or court_speeds(df)
     typical = surfaces[surface]
     if not args.tournament:
         return typical, f"a typical {surface.lower()} court. Add --tournament to use the real one."
@@ -143,6 +144,22 @@ def choose_speed(df, args, surface):
 def b_id(players, target):
     """The player id of a Player object (head to head is stored by opponent id)."""
     return next(pid for pid, pl in players.items() if pl is target)
+
+
+def chance_a_wins(players, params, a, b, surface, speed, today, tired_a=False, tired_b=False):
+    """(chance A wins, rating points the extra rules add to A). Used by main() below and by auto_log.py."""
+    w = params["surface_weight"]
+    age_a, age_b = a.age_on(today), b.age_on(today)
+    h2h_sum, h2h_n, _ = a.h2h.get(b_id(players, b), [0.0, 0, 0])
+    ace_a, ret_a = a.serve_profile()
+    ace_b, ret_b = b.serve_profile()
+    nan = float("nan")
+    adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n,
+                                float(tired_a), float(tired_b),
+                                nan if age_a is None else age_a, nan if age_b is None else age_b,
+                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, surface,
+                                speed, a.speed_pref(speed), b.speed_pref(speed)))
+    return win_probability(a.blended(surface, w) + adj, b.blended(surface, w)), adj
 
 
 def main():
@@ -182,9 +199,9 @@ def main():
     ra, rb = a.blended(surface, w), b.blended(surface, w)
     today = dt.date.today()
     age_a, age_b = a.age_on(today), b.age_on(today)
-    h2h_sum, h2h_n, h2h_wins = a.h2h.get(b_id(players, b), [0.0, 0, 0])
-    ace_a, ret_a = a.serve_profile()
-    ace_b, ret_b = b.serve_profile()
+    _, h2h_n, h2h_wins = a.h2h.get(b_id(players, b), [0.0, 0, 0])
+    ace_a, _ = a.serve_profile()
+    ace_b, _ = b.serve_profile()
     speed, speed_note = choose_speed(df, args, surface)
     pref_a, pref_b = a.speed_pref(speed), b.speed_pref(speed)
     if (args.tired_a or args.tired_b) and not params.get("fatigue_penalty"):
@@ -192,12 +209,7 @@ def main():
         # usually isn't switched on there. When YOU know a player is tired, use the measured size.
         params["fatigue_penalty"] = TIRED_PENALTY
     nan = float("nan")
-    adj = float(rule_adjustment(params, a.form_score(), b.form_score(), h2h_sum, h2h_n,
-                                float(args.tired_a), float(args.tired_b),
-                                nan if age_a is None else age_a, nan if age_b is None else age_b,
-                                a.hand, b.hand, ace_a, ret_a, ace_b, ret_b, surface,
-                                speed, pref_a, pref_b))
-    p_a = win_probability(ra + adj, rb)
+    p_a, adj = chance_a_wins(players, params, a, b, surface, speed, today, args.tired_a, args.tired_b)
     # How much of that came from serve and court speed (for the explanation line below).
     court_rules = {k: params.get(k, 0.0) for k in ("grass_serve_weight", "ace_speed_weight", "speed_pref_weight")}
     court_adj = float(rule_adjustment(court_rules, 0.0, 0.0, 0.0, 0, 0.0, 0.0, nan, nan, ace_a=ace_a, ace_b=ace_b,

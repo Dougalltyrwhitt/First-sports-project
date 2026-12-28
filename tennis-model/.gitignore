@@ -7,3 +7,7 @@ __pycache__/
 update.log
 # Betfair historical data (large, licensed: keep private)
 betfair/
+# Automatic logs: PropLine's odds and your own bets, so keep them private
+tracking/auto_*
+tracking/snapshots/
+tracking/.auto_log.lock
