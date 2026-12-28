@@ -178,12 +178,24 @@ def fetch(key, market, books=None):
     return r.json()
 
 
-def wanted(event):
-    """ATP and Challenger singles that haven't started."""
+def why_not(event):
+    """Why a match isn't logged, or "" if it is: we want ATP and Challenger singles that haven't started."""
     start = parse_time(event.get("commence_time"))
-    return (event.get("tour") in TOURS and not event.get("doubles") and not event.get("is_outright")
-            and not event.get("live") and event.get("home_team") and event.get("away_team")
-            and "/" not in event["home_team"] and start is not None and start > now_utc())
+    if event.get("tour") not in TOURS:
+        return "not ATP or Challenger"
+    if event.get("is_outright") or not event.get("home_team") or not event.get("away_team"):
+        return "tournament winner odds, not a match"
+    if event.get("doubles") or "/" in event["home_team"]:
+        return "doubles"
+    if start is None:
+        return "no start time"
+    if event.get("live") or start <= now_utc():
+        return "already started"
+    return ""
+
+
+def wanted(event):
+    return not why_not(event)
 
 
 def markets_of(event, key):
@@ -612,7 +624,18 @@ def setup():
 def check(key):
     """What can this key actually see right now?"""
     h2h, aces = fetch(key, "h2h", AU_BOOKS + SHARP), fetch(key, "total_aces")
-    for label, events, reader in (("MATCH WINNER", h2h, winner_prices), ("TOTAL ACES", aces, ace_lines)):
+    everything = fetch(key, "h2h")   # every bookie, to see what we might be missing
+    groups = {}
+    for e in everything:
+        groups.setdefault((str(e.get("tour") or "no label"), why_not(e) or "WANTED"), []).append(e)
+    print(f"\nWHAT'S IN THE FEED (every bookie): {len(everything)} tennis events. Time now: {stamp(now_utc())} UTC")
+    for (tour, reason), events in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        print(f"  {len(events):4d}  {tour}: {reason}")
+        for e in events[:2]:
+            print(f"          e.g. {e.get('home_team')} v {e.get('away_team')}, {e.get('tournament')}, "
+                  f"starts {e.get('commence_time')}, books: "
+                  + ", ".join(sorted(str(b.get("key")) for b in e.get("bookmakers") or [])[:8]))
+    for label, events, reader in (("MATCH WINNER, bookies we use", h2h, winner_prices), ("TOTAL ACES", aces, ace_lines)):
         good = [e for e in events if wanted(e)]
         print(f"\n{label}: {len(events)} tennis events in the feed, {len(good)} are ATP or Challenger singles "
               "that haven't started")
