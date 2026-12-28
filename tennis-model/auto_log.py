@@ -1,5 +1,5 @@
 """
-STEP 7: Log odds, closing odds and results by itself (paper trading, both models).
+STEP 7: Log odds, closing odds and results by itself (paper trading, all three models).
 
 Set up once:
     python auto_log.py --setup     # paste your free PropLine key (it stays on your Mac)
@@ -10,20 +10,23 @@ Then leave this running in a Terminal window:
 
 It prints each new PAPER bet as it finds it, with a Mac pop-up. In a second window:
     python auto_log.py --bets        # paper bets on matches that haven't started
-    python auto_log.py --report      # how both models are doing
+    python auto_log.py --report      # how the models are doing
     python auto_log.py --test-alert  # check the pop-up works
 
 What it does every 10 minutes
 -----------------------------
 1. Asks PropLine (prop-line.com) for ATP, Challenger and men's United Cup singles odds:
-   match winner and total aces.
+   match winner, total aces and total games.
 2. When a match is about 24 hours away, prices it with your models and adds a row to
    tracking/auto_matches.csv, plus one row per bookie with an aces line to
    tracking/auto_aces.csv. EVERY match is logged, and bet_on says whether your rules
    would have bet. That row's price never changes afterwards.
 3. Keeps overwriting the row's close_ columns until the match starts, so what's left is
    the closing price. close_mins_before says how close to the start it was caught.
-4. Every 6 hours, fetches new results (update_results.py) and fills in winners and aces.
+   Total games is logged up to three times per bookie, at about 24, 6 and 2 hours out, in
+   tracking/auto_games.csv, so the report can compare CLV by when you bet. Pinnacle's line
+   is logged too, only to judge the model: you can't bet there from Australia.
+4. Every 6 hours, fetches new results (update_results.py) and fills in winners, aces and games.
 
 Matches it can't identify for certain are never guessed. They're listed in
 tracking/auto_skipped.csv, and you can fix a name by adding a line to
@@ -60,11 +63,13 @@ import pandas as pd
 import requests
 from scipy.optimize import brentq
 
+import games_model
 from aces_evaluate import MODEL_FILE
 from aces_model import ELO_PARAMS, MIN_STATS, ace_features, prob_over, prob_under
 from betting_math import expected_value, remove_margin
 from court_speed import court_name, court_speeds
 from elo_model import DEFAULT_PARAMS, HERE, load_matches, load_params, run_elo
+from games_evaluate import MODEL_FILE as GAMES_FILE
 from price_aces import predict_aces, this_event
 from price_match import (H2H_ALERT, MAX_AGE, MAX_GAP, MIN_EDGE, MIN_MATCHES_TO_BET, b_id, chance_a_wins,
                          choose_speed, find_player, normalise)
@@ -75,6 +80,7 @@ KEY_FILE = os.path.join(os.path.expanduser("~"), ".propline_key")
 TRACKING = os.path.join(HERE, "tracking")
 MATCH_LOG = os.path.join(TRACKING, "auto_matches.csv")
 ACES_LOG = os.path.join(TRACKING, "auto_aces.csv")
+GAMES_LOG = os.path.join(TRACKING, "auto_games.csv")
 SKIPPED = os.path.join(TRACKING, "auto_skipped.csv")
 NAMES = os.path.join(TRACKING, "auto_names.csv")
 SNAPSHOTS = os.path.join(TRACKING, "snapshots")
@@ -82,8 +88,10 @@ SNAPSHOTS = os.path.join(TRACKING, "snapshots")
 AU_BOOKS = ["betr_au", "palmerbet", "tab_au", "ladbrokes_au", "playup"]   # bookies you could bet with
 SHARP = ["betfair_ex", "pinnacle"]        # what we compare with
 TOURS = {"ATP", "Challenger"}             # plus the United Cup, which the feed files under "Team"
-EVERY_MINUTES = 10                        # 2 requests each time = 288 a day; the free plan allows 1,000
+EVERY_MINUTES = 10                        # 3 requests each time = 432 a day; the free plan allows 1,000
 RESULTS_EVERY_HOURS = 6
+GAMES_BOOKS = AU_BOOKS + ["pinnacle"]
+GAMES_TIMES = {"24h": (26, 18), "6h": (7, 4), "2h": (2.5, 1)}   # log a total games price in each of these windows
 LOG_WITHIN_HOURS = 26                     # price a match once it's this close ("about 24 hours out")
 STOP_WAITING_HOURS = 3                    # until then, wait for both an Australian and a Betfair price
 CLOSE_WITHIN_MINUTES = 90                 # a "closing" price caught earlier than this doesn't count as one
@@ -101,6 +109,10 @@ ACES_COLUMNS = ["event_id", "start_utc", "logged_utc", "hours_before", "tourname
                 "best_of", "player_a", "player_b", "id_a", "id_b", "met_lately", "model_average", "model_spread",
                 "bookie", "line", "odds_over", "odds_under", "model_p_over", "bet_on", "no_bet_reason",
                 "close_mins_before", "close_line", "close_over", "close_under", "total_aces"]
+GAMES_COLUMNS = ["event_id", "bet_time", "start_utc", "logged_utc", "hours_before", "tournament", "court", "level",
+                 "surface", "best_of", "player_a", "player_b", "id_a", "id_b", "met_lately", "model_average", "bookie",
+                 "line", "odds_over", "odds_under", "model_p_over", "bet_on", "no_bet_reason", "close_mins_before",
+                 "close_line", "close_over", "close_under", "total_games", "model_chances"]
 
 
 # ---------------------------------------------------------------- small helpers
@@ -238,14 +250,23 @@ def winner_prices(event):
     return out
 
 
-def ace_lines(event):
+def one_player_only(event, m):
+    """Is this market about a set, or one player's games, rather than the whole match?"""
+    text = f" {normalise(m.get('description') or '')} "
+    named = [f" {normalise(event[side]).split()[-1]} " in text for side in ("home_team", "away_team")]
+    return named[0] != named[1] or bool(re.search(r" (set|sets) ", text))
+
+
+def main_lines(event, market, lowest=0.0):
     """bookie -> (line, over odds, under odds): its main line, or the most even one if it doesn't say."""
     found = {}
-    for book, m, outcomes in markets_of(event, "total_aces"):
+    for book, m, outcomes in markets_of(event, market):
+        if market == "totals" and one_player_only(event, m):
+            continue
         by_line = {}
         for o in outcomes:
             side = str(o.get("name") or "").strip().lower().split(" ")[0]
-            if side in ("over", "under") and o.get("point") is not None:
+            if side in ("over", "under") and o.get("point") is not None and float(o["point"]) >= lowest:
                 by_line.setdefault(float(o["point"]), {})[side] = decimal_odds(o)
         for line, p in by_line.items():
             if "over" in p and "under" in p and -0.03 < 1 / p["over"] + 1 / p["under"] - 1 < 0.25:
@@ -255,14 +276,32 @@ def ace_lines(event):
     return {b: v for b, (_, v) in found.items()}
 
 
+def ace_lines(event):
+    return main_lines(event, "total_aces")
+
+
+def game_lines(event):
+    """Total games in the match. Lines under 12 can't be that (sets, or one set's games), and quarter lines
+    (22.25) split the stake, so both are left out."""
+    return {b: q for b, q in main_lines(event, "totals", 12.0).items() if q[0] * 2 == int(q[0] * 2)}
+
+
 def get_board(key):
-    """One entry per upcoming match: the event plus its match winner prices and ace lines."""
+    """One entry per upcoming match: the event plus its match winner prices, ace lines and total games lines."""
     board = {}
     for market, books, reader, slot in (("h2h", AU_BOOKS + SHARP, winner_prices, "winner"),
-                                        ("total_aces", None, ace_lines, "aces")):
-        for e in fetch(key, market, books):
+                                        ("total_aces", None, ace_lines, "aces"),
+                                        ("totals", GAMES_BOOKS, game_lines, "games")):
+        try:
+            events = fetch(key, market, books)
+        except (RuntimeError, requests.RequestException) as e:
+            if slot != "games":
+                raise
+            print(f"  No total games lines this time ({str(e)[:100]}). The rest is fine.")   # never cost the others
+            continue
+        for e in events:
             if why_not(e) in ("", UNNAMED):   # unnamed ones are kept in case a bookie names them later
-                item = board.setdefault(str(e["id"]), {"event": e, "winner": {}, "aces": {}})
+                item = board.setdefault(str(e["id"]), {"event": e, "winner": {}, "aces": {}, "games": {}})
                 item[slot] = reader(e)
     return board
 
@@ -272,11 +311,11 @@ def save_snapshot(board):
     os.makedirs(SNAPSHOTS, exist_ok=True)
     with gzip.open(os.path.join(SNAPSHOTS, f"{now_utc():%Y-%m-%d}.jsonl.gz"), "at", encoding="utf-8") as f:
         for eid, x in board.items():
-            if x["winner"] or x["aces"]:
+            if x["winner"] or x["aces"] or x["games"]:
                 e = x["event"]
                 f.write(json.dumps({"seen": stamp(now_utc()), "id": eid, "start": e["commence_time"],
                                     "tournament": e.get("tournament"), "a": e["home_team"], "b": e["away_team"],
-                                    "winner": x["winner"], "aces": x["aces"]}) + "\n")
+                                    "winner": x["winner"], "aces": x["aces"], "games": x["games"]}) + "\n")
 
 
 # ---------------------------------------------------------------- matching names, pricing
@@ -291,7 +330,7 @@ def meetings(df, a, b, start, place):
 
 
 class Models:
-    """Results, ratings and both models, loaded once and reloaded only when new results arrive."""
+    """Results, ratings and the models, loaded once and reloaded only when new results arrive."""
     def __init__(self):
         self.loaded = None
 
@@ -313,6 +352,15 @@ class Models:
         else:
             print("No aces model yet, so aces lines aren't being logged. Stop this, run  python aces_evaluate.py  "
                   "once, then start it again.")
+        self.games_model = None
+        if os.path.exists(GAMES_FILE):
+            with open(GAMES_FILE) as f:
+                self.games_model = json.load(f)
+            self.games_players = run_elo(self.df, games_model.ELO_PARAMS)[1]
+            self.games_ratings = games_model.games_features(self.df, games_model.total_games(self.df))[1]
+        else:
+            print("No total games model yet, so those lines aren't being logged. Stop this, run  "
+                  "python games_evaluate.py  once, then start it again.")
         newest = self.df["date"].max()
         active = self.df[self.df["date"] >= newest - pd.Timedelta(days=400)]
         self.active = set(active["winner_id"]) | set(active["loser_id"])
@@ -412,6 +460,23 @@ class Models:
         thin = [pl.name for pl, i in ((a, x["id_a"]), (b, x["id_b"])) if self.profiles[i].n < MIN_STATS]
         return mu, r, f"too few ace stats: {', '.join(thin)}" if thin else ""
 
+    def games(self, x):
+        """(chance of every total, why it's not a bet) for total games."""
+        day = pd.Timestamp(x["start"].date())
+        days = 16 if x["level"] in NO_BET_LEVELS else 6    # 7 or more could be last week's event in the same city
+        now = self.df[(self.df["date"] >= day - pd.Timedelta(days=days)) & (self.df["date"] <= day)
+                      & (self.df["surface"] == x["surface"])]
+        now = now[now["tourney_name"].map(court_name) == court_name(x["tournament"])]
+        event = now["tourney_id"].iloc[-1] if len(now) else None      # set if the event has already begun
+        f = games_model.match_features(self.games_ratings, x["id_a"], x["id_b"], x["tournament"], x["surface"], event)
+        a, b = self.games_players[x["id_a"]], self.games_players[x["id_b"]]
+        w = games_model.ELO_PARAMS["surface_weight"]
+        row = pd.DataFrame([{**f, "surface": x["surface"], "level": x["level"], "best_of": x["best_of"],
+                             "court_speed": x["speed"] if event is None else now["court_speed"].iloc[-1],
+                             "gap": (a.blended(x["surface"], w) - b.blended(x["surface"], w)) / 400.0}])
+        thin = "" if f["n"] >= MIN_STATS else "too few serve stats"
+        return games_model.predict(self.games_model, row)[0], thin
+
 
 # ---------------------------------------------------------------- the rows
 
@@ -470,6 +535,44 @@ def aces_row(eid, x, mu, r, thin, book, quote):
             "bet_on": "" if reasons else side, "no_bet_reason": "; ".join(reasons), "total_aces": ""}
 
 
+def games_chances(p, line):
+    """(over, under) from the chance of every total. What's left is landing on the line: money back."""
+    k = np.arange(len(p))
+    return float(p[k > line].sum()), float(p[k < line].sum())
+
+
+def pack(p):
+    return " ".join(f"{k}:{v:.5f}" for k, v in enumerate(p) if v >= 0.00001)
+
+
+def unpack(text):
+    p = np.zeros(66)
+    for part in str(text).split():
+        k, v = part.split(":")
+        p[int(k)] = float(v)
+    return p
+
+
+def games_row(eid, x, p, thin, book, quote, when):
+    line, over_odds, under_odds = quote
+    over, under = games_chances(p, line)
+    p_over = over / (over + under)
+    gap = abs(p_over - remove_margin(over_odds, under_odds)[0])
+    evs = {"over": over * (over_odds - 1) - under, "under": under * (under_odds - 1) - over}
+    side = max(evs, key=evs.get)
+    reasons = [text for bad, text in ((evs[side] <= MIN_EDGE, f"EV {evs[side]:+.0%}"),
+                                      (gap > MAX_GAP, f"model and bookie {gap:.0%} apart"),
+                                      (bool(thin), thin)) if bad]
+    return {"event_id": eid, "bet_time": when, "start_utc": stamp(x["start"]), "logged_utc": stamp(now_utc()),
+            "hours_before": round((x["start"] - now_utc()).total_seconds() / 3600, 1), "tournament": x["tournament"],
+            "court": court_name(x["tournament"]), "level": x["level"], "surface": x["surface"], "best_of": x["best_of"],
+            "player_a": x["a"].name, "player_b": x["b"].name, "id_a": str(x["id_a"]), "id_b": str(x["id_b"]),
+            "met_lately": x["met"], "model_average": round(float(p @ np.arange(len(p))), 2), "bookie": book, "line": line,
+            "odds_over": over_odds, "odds_under": under_odds, "model_p_over": round(p_over, 4),
+            "bet_on": "" if reasons else side, "no_bet_reason": "; ".join(reasons), "total_games": "",
+            "model_chances": pack(p)}
+
+
 def update_close(row, item, kind):
     """Overwrite the closing price with today's latest. Called only before the match starts."""
     start = parse_time(item["event"]["commence_time"])
@@ -477,7 +580,7 @@ def update_close(row, item, kind):
         new = {f"close_{n}_{s}": item["winner"][book][i] for n, book in (("betfair", "betfair_ex"),
                ("pinnacle", "pinnacle")) if book in item["winner"] for i, s in enumerate("ab")}
     else:
-        quote = item["aces"].get(row["bookie"])
+        quote = item[kind].get(row["bookie"])
         new = dict(zip(("close_line", "close_over", "close_under"), quote)) if quote else {}
     row["start_utc"] = stamp(start)   # starts get moved
     if new:
@@ -490,7 +593,7 @@ def update_close(row, item, kind):
 
 def settle(rows, kind, df):
     """Fill in results from the results data. Returns how many were filled in."""
-    column, done, now = ("result" if kind == "winner" else "total_aces"), 0, now_utc()
+    column, done, now = {"winner": "result", "aces": "total_aces", "games": "total_games"}[kind], 0, now_utc()
     for row in rows:
         start = parse_time(row["start_utc"])
         if row.get(column) or start > now:
@@ -510,6 +613,9 @@ def settle(rows, kind, df):
                 value = "void"
             elif kind == "winner":
                 value = "A" if m["winner_id"] == a else "B"
+            elif kind == "games":
+                total = games_model.total_games(m.to_frame().T)[0]
+                value = int(total) if total == total else ""
             elif m["w_ace"] == m["w_ace"] and m["l_ace"] == m["l_ace"] and m["w_svpt"] > 0:
                 value = int(m["w_ace"] + m["l_ace"])
         if value == "" and now - start > dt.timedelta(days=GIVE_UP_DAYS):
@@ -540,7 +646,20 @@ def best_aces(rows):
     return best
 
 
-def describe_bets(matches, aces):
+def games_bets(rows, books):
+    """At most one total games bet per match and bet time, at the best value among these bookies."""
+    best = {}
+    for r in rows:
+        if r["bet_on"] and r["bookie"] in books:
+            over = r["bet_on"] == "over"
+            p, odds = num(r["model_p_over"]), num(r["odds_over" if over else "odds_under"])
+            value, key = (p if over else 1 - p) * odds, (r["event_id"], r["bet_time"])
+            if key not in best or value > best[key][0]:
+                best[key] = (value, r, over, odds)
+    return best
+
+
+def describe_bets(matches, aces, games=()):
     """[(start, headline, details)] for the paper bets in these rows, soonest match first."""
     bets = []
     for r in matches:
@@ -558,6 +677,17 @@ def describe_bets(matches, aces):
             win, lose = lose, win
         bets.append((r, f"{'Over' if over else 'Under'} {line:g} total aces", r["bookie"], odds, win / (win + lose),
                      win * (odds - 1) - lose, 1 + (MIN_EDGE + lose) / win, f"Model average {mu:.1f} aces."))
+    latest = {}      # one per match: the most recent price that was a bet
+    for (event, _), found in games_bets(games, AU_BOOKS).items():
+        if event not in latest or num(found[1]["hours_before"]) < num(latest[event][1]["hours_before"]):
+            latest[event] = found
+    for _, r, over, odds in latest.values():
+        win, lose = games_chances(unpack(r["model_chances"]), num(r["line"]))
+        if not over:
+            win, lose = lose, win
+        bets.append((r, f"{'Over' if over else 'Under'} {num(r['line']):g} total games", r["bookie"], odds,
+                     win / (win + lose), win * (odds - 1) - lose, 1 + (MIN_EDGE + lose) / win,
+                     f"Model average {num(r['model_average']):.1f} games."))
     out = []
     for r, pick, book, odds, p, ev, least, note in bets:
         start = parse_time(r["start_utc"])
@@ -585,8 +715,8 @@ def pop_up(title, text):
         pass
 
 
-def announce(matches, aces):
-    bets = describe_bets(matches, aces)
+def announce(matches, aces, games=()):
+    bets = describe_bets(matches, aces, games)
     if not bets:
         return
     print(f"\n*** {len(bets)} NEW PAPER BET{'S' if len(bets) > 1 else ''} (no proven edge yet) ***")
@@ -602,9 +732,10 @@ def announce(matches, aces):
 
 def show_bets():
     now = now_utc()
-    matches, aces = ([r for r in read_rows(path) if parse_time(r["start_utc"]) > now] for path in (MATCH_LOG, ACES_LOG))
-    bets = describe_bets(matches, aces)
-    print(f"{len(bets)} paper bets on matches that haven't started ({len({r['event_id'] for r in matches + aces})} "
+    matches, aces, games = ([r for r in read_rows(path) if parse_time(r["start_utc"]) > now]
+                            for path in (MATCH_LOG, ACES_LOG, GAMES_LOG))
+    bets = describe_bets(matches, aces, games)
+    print(f"{len(bets)} paper bets on matches that haven't started ({len({r['event_id'] for r in matches + aces + games})} "
           "upcoming matches logged so far)\n")
     for _, _, details in bets:
         print(details + "\n")
@@ -616,22 +747,26 @@ def one_pass(key, models):
     """Everything that happens every 10 minutes."""
     board = get_board(key)
     save_snapshot(board)
-    matches, aces = read_rows(MATCH_LOG), read_rows(ACES_LOG)
+    matches, aces, games = read_rows(MATCH_LOG), read_rows(ACES_LOG), read_rows(GAMES_LOG)
     fixes = {normalise(r["feed_name"]): r["data_name"] for r in read_rows(NAMES)}
     skipped = {r["event_id"]: r for r in read_rows(SKIPPED)}
-    added = [0, 0]
-    old_matches, old_aces = len(matches), len(aces)
+    added = [0, 0, 0]
+    old_matches, old_aces, old_games = len(matches), len(aces), len(games)
     told = {r["event_id"] for r in aces if r["bet_on"]}   # one aces alert per match, even if more bookies join in
+    told_games = {e for e, _ in games_bets(games, AU_BOOKS)}
 
     for eid, item in board.items():
         hours = (parse_time(item["event"]["commence_time"]) - now_utc()).total_seconds() / 3600
-        mine, my_aces = find_row(matches, item), find_row(aces, item)
+        mine, my_aces, my_games = find_row(matches, item), find_row(aces, item), find_row(games, item)
         if hours <= LOG_WITHIN_HOURS:
             books = item["winner"]
             ready = "betfair_ex" in books and any(b in books for b in AU_BOOKS)
             need_winner = not mine and (ready or (books and hours <= STOP_WAITING_HOURS))
             need_aces = [b for b in item["aces"] if models.ace_model and b not in {r["bookie"] for r in my_aces}]
-            if need_winner or need_aces:
+            when = next((k for k, (far, near) in GAMES_TIMES.items() if near <= hours <= far), None)
+            have = {(r["bookie"], r["bet_time"]) for r in my_games}
+            need_games = [b for b in item["games"] if models.games_model and when and (b, when) not in have]
+            if need_winner or need_aces or need_games:
                 x = models.price(item, fixes)
                 if x is None:
                     pass
@@ -660,19 +795,32 @@ def one_pass(key, models):
                                 aces.append(row)
                                 my_aces.append(row)
                                 added[1] += 1
+                    if need_games:
+                        p, thin = models.games(x)
+                        for book in need_games:
+                            if not any(twin(q) and (q["bookie"], q["bet_time"]) == (book, when) for q in games):
+                                row = games_row(eid, x, p, thin, book, item["games"][book], when)
+                                games.append(row)
+                                my_games.append(row)
+                                added[2] += 1
         for r in mine:
             update_close(r, item, "winner")
         for r in my_aces:
             update_close(r, item, "aces")
+        for r in my_games:
+            update_close(r, item, "games")
 
-    settled = settle(matches, "winner", models.df), settle(aces, "aces", models.df)
+    settled = (settle(matches, "winner", models.df) + settle(aces, "aces", models.df)
+               + settle(games, "games", models.df))
     write_rows(MATCH_LOG, MATCH_COLUMNS, matches)
     write_rows(ACES_LOG, ACES_COLUMNS, aces)
+    write_rows(GAMES_LOG, GAMES_COLUMNS, games)
     write_rows(SKIPPED, ["event_id", "start_utc", "tournament", "player_a", "player_b", "reason"], skipped.values())
-    print(f"{dt.datetime.now():%a %H:%M}  {len(board)} upcoming matches with odds. Logged {added[0]} new matches and "
-          f"{added[1]} aces lines, filled in {settled[0] + settled[1]} results. "
-          f"Total so far: {len(matches)} matches, {len(aces)} aces lines.", flush=True)
-    announce(matches[old_matches:], [r for r in aces[old_aces:] if r["event_id"] not in told])
+    print(f"{dt.datetime.now():%a %H:%M}  {len(board)} upcoming matches with odds. Logged {added[0]} new matches, "
+          f"{added[1]} aces lines and {added[2]} total games lines, filled in {settled} results. "
+          f"Total so far: {len(matches)} matches, {len(aces)} aces lines, {len(games)} total games lines.", flush=True)
+    announce(matches[old_matches:], [r for r in aces[old_aces:] if r["event_id"] not in told],
+             [r for r in games[old_games:] if r["event_id"] not in told_games])
 
 
 def run_forever(key, once=False):
@@ -728,6 +876,7 @@ def setup():
 def check(key):
     """What can this key actually see right now?"""
     h2h, aces = fetch(key, "h2h", AU_BOOKS + SHARP), fetch(key, "total_aces")
+    games = fetch(key, "totals")     # every bookie here, though only GAMES_BOOKS get logged
     everything = fetch(key, "h2h")   # every bookie, to see what we might be missing
     groups = {}
     for e in everything:
@@ -739,7 +888,8 @@ def check(key):
             print(f"          e.g. {e.get('home_team')} v {e.get('away_team')}, {e.get('tournament')}, "
                   f"starts {e.get('commence_time')}, books: "
                   + ", ".join(sorted(str(b.get("key")) for b in e.get("bookmakers") or [])[:8]))
-    for label, events, reader in (("MATCH WINNER, bookies we use", h2h, winner_prices), ("TOTAL ACES", aces, ace_lines)):
+    for label, events, reader in (("MATCH WINNER, bookies we use", h2h, winner_prices), ("TOTAL ACES", aces, ace_lines),
+                                  ("TOTAL GAMES, every bookie", games, game_lines)):
         good = [e for e in events if wanted(e)]
         print(f"\n{label}: {len(events)} tennis events in the feed, {len(good)} are ATP, Challenger or United Cup singles "
               "that haven't started")
@@ -772,11 +922,22 @@ def log_loss(p_won):
 
 def fair_close_over(r):
     """The closing market's chance of over at the line WE took. If the line moved, find the average number of aces
-    the closing price implies (with our model's spread), then read our line off that."""
+    (or the lean in total games) the closing price implies (with our model's spread), then read our line off that."""
     p = remove_margin(num(r["close_over"]), num(r["close_under"]))[0]
-    ours, close, spread = num(r["line"]), num(r["close_line"]), num(r["model_spread"])
+    ours, close, spread = num(r["line"]), num(r["close_line"]), num(r.get("model_spread"))
     if ours == close:
         return p
+    if "model_chances" in r:       # total games: lean the model's chances until they agree with the closing price
+        base = unpack(r["model_chances"])
+
+        def leaned(c, line):
+            q = base * np.exp(c * (np.arange(len(base)) - 25))
+            o, u = games_chances(q, line)
+            return o / (o + u) if o + u > 0 else float("nan")
+        try:
+            return leaned(brentq(lambda c: leaned(c, close) - p, -1.5, 1.5), ours)
+        except ValueError:
+            return float("nan")
 
     def share(mu, line):
         o, u = float(prob_over(mu, spread, line)), float(prob_under(mu, spread, line))
@@ -789,6 +950,45 @@ def fair_close_over(r):
 
 def caught(r, column):
     return num(r.get(column)) > 1 and num(r.get("close_mins_before")) <= CLOSE_WITHIN_MINUTES
+
+
+def report_games():
+    now, every = now_utc(), read_rows(GAMES_LOG)
+    done = [r for r in every if num(r["total_games"]) >= 0]
+    print(f"\nTOTAL GAMES: {len(every)} prices on {len({r['event_id'] for r in every})} matches, {len(done)} finished")
+    for title, books in (("Australian bookies", AU_BOOKS), ("Pinnacle (only to judge the model, you can't bet there)",
+                                                            ["pinnacle"])):
+        rows = [r for r in every if r["bookie"] in books]
+        if not rows:
+            print(f"  {title}: nothing logged yet")
+            continue
+        print(f"  {title}:")
+        for when in GAMES_TIMES:
+            here = [r for r in rows if r["bet_time"] == when]
+            scores = {}
+            for r in here:
+                total, line = num(r["total_games"]), num(r["line"])
+                if total >= 0 and total != line:
+                    m, k = num(r["model_p_over"]), remove_margin(num(r["odds_over"]), num(r["odds_under"]))[0]
+                    scores.setdefault(r["event_id"], []).append([-math.log(v if total > line else 1 - v) for v in (m, k)])
+            bets, clv, profit = games_bets(here, books), [], []
+            for _, r, over, odds in bets.values():
+                if parse_time(r["start_utc"]) <= now and caught(r, "close_over"):
+                    p = fair_close_over(r)
+                    if p == p:
+                        clv.append(odds * (p if over else 1 - p) - 1)
+                total, line = num(r["total_games"]), num(r["line"])
+                if total >= 0:
+                    profit.append(0.0 if total == line else odds - 1 if (total > line) == over else -1.0)
+            print(f"    {when} out: {len({r['event_id'] for r in here})} matches, {len(bets)} paper bets")
+            if scores:
+                s = np.array([np.mean(v, axis=0) for v in scores.values()])
+                print(f"      Accuracy on {len(s)} (log loss, lower is better): model {s[:, 0].mean():.4f}, "
+                      f"bookie {s[:, 1].mean():.4f}")
+            if clv:
+                print(f"      CLV against the same bookie's closing line: {average(clv)} from {len(clv)} bets")
+            if profit:
+                print(f"      Return per $1: {average(profit)} from {len(profit)} finished bets")
 
 
 def report():
@@ -862,6 +1062,8 @@ def report():
     if profit:
         print(f"    Return per $1: {average(profit)} from {len(profit)} finished bets")
 
+    report_games()
+
     missed = read_rows(SKIPPED)
     if missed:
         print(f"\nSKIPPED: {len(missed)} matches it couldn't identify. See tracking/auto_skipped.csv. The latest:")
@@ -878,7 +1080,7 @@ def main():
     ap.add_argument("--setup", action="store_true", help="save your PropLine key")
     ap.add_argument("--check", action="store_true", help="show which bookies and matches the key can see")
     ap.add_argument("--once", action="store_true", help="do one check, then stop")
-    ap.add_argument("--report", action="store_true", help="how both models are doing")
+    ap.add_argument("--report", action="store_true", help="how the models are doing")
     ap.add_argument("--bets", action="store_true", help="list paper bets on matches that haven't started")
     ap.add_argument("--test-alert", action="store_true", help="show a test pop-up")
     args = ap.parse_args()

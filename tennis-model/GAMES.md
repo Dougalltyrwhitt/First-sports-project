@@ -1,8 +1,7 @@
 # Total games model
 
 Predicts how many games a match will last, and the chance of over or under any line. It's separate from the
-match winner and aces models and changes nothing in them. It is **not** in the logger, and nothing here suggests
-betting it yet.
+match winner and aces models and changes nothing in them. `auto_log.py` logs it as **paper bets only**.
 
 ```
 python games_evaluate.py     # tests the model (about a minute), saves outputs/games_model.json
@@ -61,10 +60,19 @@ trades before the start (Challenger total games never traded in this file).
 | Model's bets, EV over 3% | +6.1%, noise 2.2% | +9.1%, noise 2.7% |
 | ...only where that side really traded | +4.5%, noise 3.2% | +7.4%, noise 4.1% |
 
+"Noise" is one standard error; a 95% range is about twice as wide each way.
+
+CLV by when you bet, EV over 3%, against the last trade in the final hour (95% ranges):
+
+| Bet placed | Bets | Before commission | After 5% commission | Fake models, after |
+|---|---:|---:|---:|---:|
+| About 24h out | 178 | -0.4% (-1.3 to +0.4) | -3.1% (-3.9 to -2.2) | -3.0% |
+| About 6h out | 482 | +0.2% (-0.2 to +0.7) | -2.4% (-2.9 to -2.0) | -2.8% |
+| About 2h out | 566 | +0.2% (-0.2 to +0.6) | -2.4% (-2.8 to -2.1) | -2.8% |
+
 **Promising, not proven.** The model is about as accurate as these prices, and mixing it in helps a little. But:
 
-- About 24 hours out, prices did not move toward the model (473 matches). CLV was -2.9% after commission, about the
-  same as fake models.
+- CLV after commission was negative at every time. 6h and 2h out were slightly better than fake models, 24h wasn't.
 - Part of the profit is just that overs were too short; betting every under made money too.
 - It's mostly best-of-5 matches and 2025. In 2026, bets on a side that really traded returned -1.2% (noise 5.2%).
 - The file has no amounts. Many of these prices could have been for a few dollars, and may not have been available.

@@ -12,7 +12,7 @@ Uses the small file made by count_markets.py (outputs/total_games_prices.gz). Ru
 2. PRETEND BETS at that price, after commission. Compared with always betting under, and with
    fake models. If only the over traded, the under price is worked out from it, and may never
    have been on offer, so bets on a side that really traded are shown separately.
-3. CLV: a price 18 to 30 hours out against a later price on the SAME line. Compared with "fake"
+3. CLV: a price about 24, 6 or 2 hours out against a later price on the SAME line. Compared with "fake"
    models (the real model's opinions shuffled between matches), because old prices are jumpy
    and even a fake model gets some CLV just from them settling down.
 
@@ -32,7 +32,7 @@ import pandas as pd
 
 import betfair_check as bc
 from aces_evaluate import noise, ou_loss
-from count_markets import CLOSE_HOURS, EARLY, HOUR, total_lines
+from count_markets import CLOSE_HOURS, HOUR, total_lines
 from elo_model import OUTPUT_DIR, load_matches
 from games_evaluate import MODEL_FILE
 from games_model import build, predict, prob_over
@@ -40,6 +40,7 @@ from games_model import build, predict, prob_over
 LOW, HIGH = 0.25, 0.75       # prices outside this are long shots or freaks, not the main line
 BOOK = (0.95, 1.05)          # when both sides traded, their prices must add up to this
 WINDOWS = {"last 12 hours": CLOSE_HOURS, "last hour": 1}
+BET_TIMES = {"about 24h out (18-30h)": (30, 18), "about 6h out (4-8h)": (8, 4), "about 2h out (1-3h)": (3, 1)}
 EDGES = (0.0, 0.03, 0.05, 0.10)
 N_FAKE = 500
 
@@ -195,37 +196,39 @@ def near_start(bf, p, label, hours):
               f"(noise {noise(real):.1%})")
 
 
-def clv(bf, p):
+def clv(bf, p, label, far, near, close_hours):
+    """Bet at the last price in the window; the close is the last trade in the final `close_hours`."""
     rows = []
     for i, m in enumerate(bf["market"]):
         off, best = m["used_start"], None
         for line, s in total_lines(m).items():
-            a, b = over_chance(s, off, EARLY[1], EARLY[0]), over_chance(s, off, CLOSE_HOURS, 0)
+            a, b = over_chance(s, off, far, near), over_chance(s, off, close_hours, 0)
             if a and b and (best is None or abs(a[0] - 0.5) < abs(best[1] - 0.5)):
                 best = (line, a[0], b[0])
         if best:
             rows.append((i, *best))
     i, line, early, late = (np.array(x) for x in zip(*rows))
     i = i.astype(int)
-    print(f"\n3. CLV, ABOUT 24 HOURS OUT v THE LAST 12 HOURS: {len(i):,} matches")
+    print(f"   {label}: {len(i):,} matches")
     com = np.array([(m["commission"] or 5) / 100 for m in bf["market"]])[i]
-    pm = fair_over(p[i], line)
-    diff, rng = logit(np.clip(pm, 0.01, 0.99)) - logit(early), np.random.default_rng(1)
+    diff, rng = logit(np.clip(fair_over(p[i], line), 0.01, 0.99)) - logit(early), np.random.default_rng(1)
 
     def value(d, e):
         chance = 1 / (1 + np.exp(-(logit(early) + d)))
-        side = chance > early
-        mine, price, close = (np.where(side, x, 1 - x) for x in (chance, early, late))
+        mine, price, close = (np.where(chance > early, x, 1 - x) for x in (chance, early, late))
         win = (1 / price - 1) * (1 - com)
         bet = mine * win - (1 - mine) > e
-        return (close * win - (1 - close))[bet], (close - price)[bet]
+        return (close / price - 1)[bet], (close * win - (1 - close))[bet]
     for e in EDGES:
-        v, move = value(diff, e)
-        if len(v) < 20:
+        before, after = value(diff, e)
+        if len(after) < 20:
             continue
-        fakes = [value(rng.permutation(diff), e)[0].mean() for _ in range(N_FAKE)]
-        print(f"   EV over {e:.0%}: {len(v):4} bets, price moved our way {move.mean():+.2%}, CLV after commission "
-              f"{v.mean():+.2%} (noise {noise(v):.2%}); fakes {np.mean(fakes):+.2%}, real beats {np.mean(v.mean() > fakes):.0%} of them")
+        fakes = np.array([[x.mean() for x in value(rng.permutation(diff), e)] for _ in range(N_FAKE)])
+        r = [1.96 * noise(x) for x in (before, after)]
+        print(f"     EV over {e:3.0%}: {len(after):4} bets | before commission {before.mean():+.1%} "
+              f"({before.mean() - r[0]:+.1%} to {before.mean() + r[0]:+.1%}), fakes {fakes[:, 0].mean():+.1%} | "
+              f"after {after.mean():+.1%} ({after.mean() - r[1]:+.1%} to {after.mean() + r[1]:+.1%}), "
+              f"fakes {fakes[:, 1].mean():+.1%} | beats {np.mean(after.mean() > fakes[:, 1]):.0%} of fakes")
 
 
 def main():
@@ -243,7 +246,12 @@ def main():
     p = predict(model, rows)
     for label, hours in WINDOWS.items():
         near_start(bf, p, label, hours)
-    clv(bf, p)
+    print("\n3. CLV by when you bet (brackets are 95% ranges)")
+    for close, hours in (("the last hour", 1), ("the last 12 hours", CLOSE_HOURS)):
+        print(f"  Close = last trade in {close}")
+        for label, (far, near) in BET_TIMES.items():
+            if near >= hours:
+                clv(bf, p, label, far, near, hours)
 
 
 if __name__ == "__main__":

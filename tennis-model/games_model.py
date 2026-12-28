@@ -155,6 +155,15 @@ class GamesProfile:
         return self.ret / (self.ret_pts + prior)
 
 
+class Ratings(defaultdict):
+    """player id -> GamesProfile, plus what's known about surfaces, courts and events. For pricing new matches."""
+    def __init__(self):
+        super().__init__(GamesProfile)
+        self.base = {s: [v * SURFACE_POINTS, SURFACE_POINTS] for s, v in START_LEVEL.items()}
+        self.court, self.event = defaultdict(lambda: [0.0, 0.0]), defaultdict(lambda: [0.0, 0.0])
+        self.going_in = {}      # (event, surface) -> the court's history just before that event began
+
+
 def total_games(df):
     """
     Games in each finished match, else NaN. A tie-break set is 13 games. Matches with a
@@ -178,37 +187,44 @@ def total_games(df):
 
 
 def games_features(df, totals, settings=None):
-    """Walk through every match in order. Returns (features known BEFORE each match, profiles today)."""
+    """Walk through every match in order. Returns (features known BEFORE each match, Ratings today)."""
     st = {**SETTINGS, **(settings or {})}
     keep, prior = 0.5 ** (1.0 / st["memory"]), st["prior"]
-    players = defaultdict(GamesProfile)
-    base = {s: [v * SURFACE_POINTS, SURFACE_POINTS] for s, v in START_LEVEL.items()}
-    court, event = defaultdict(lambda: [0.0, 0.0]), defaultdict(lambda: [0.0, 0.0])
+    players = Ratings()
+    base, court, event = players.base, players.court, players.event
     names = {n: court_name(n) for n in df["tourney_name"].unique()}
     ok, out = has_stats(df), np.full((len(df), 8), np.nan)
     wait_event, wait_court, now, today = [], [], None, None
     cols = ["date", "winner_id", "loser_id", "tourney_id", "tourney_name", "round", "surface", "best_of",
             "w_svpt", "l_svpt", "w_1stWon", "w_2ndWon", "l_1stWon", "l_2ndWon"]
+
+    def add_event():
+        for k, x, n in wait_event:
+            event[k][0] += x
+            event[k][1] += n
+        wait_event.clear()
+
+    def add_court():
+        for k, s, x, won, n in wait_court:
+            court[k][0] += x
+            court[k][1] += n
+            base[s][0] += won
+            base[s][1] += n
+        wait_court.clear()
+
     for i, m in enumerate(df[cols].itertuples(index=False)):
         if (m.tourney_id, m.round) != now:        # matches in the same round don't know about each other
-            for k, x, n in wait_event:
-                event[k][0] += x
-                event[k][1] += n
-            wait_event.clear()
+            add_event()
             now = (m.tourney_id, m.round)
         if m.date != today:                       # a court's history is earlier tournaments only
-            for k, s, x, won, n in wait_court:
-                court[k][0] += x
-                court[k][1] += n
-                base[s][0] += won
-                base[s][1] += n
-            wait_court.clear()
+            add_court()
             today = m.date
         a, b, s = players[m.winner_id], players[m.loser_id], m.surface
         level = base[s][0] / base[s][1]
         ck, ek = (names[m.tourney_name], s), (m.tourney_id, s)
         c = court[ck][0] / (court[ck][1] + st["court_prior"])
         e = event[ek][0] / (event[ek][1] + st["event_prior"])
+        players.going_in.setdefault(ek, c)
         sa, sb, ra, rb = a.serve(prior), b.serve(prior), a.returning(prior), b.returning(prior)
         simple = np.mean(a.recent) + np.mean(b.recent) if a.recent and b.recent else np.nan
         out[i] = (level, (sa + sb) / 2, (ra + rb) / 2, c, e, (sa + ra - sb - rb) / 2, simple / 2, min(a.n, b.n))
@@ -232,8 +248,25 @@ def games_features(df, totals, settings=None):
             for p in (a, b):
                 p.recent.append(totals[i])
                 del p.recent[:-SIMPLE_WINDOW]
+    add_event()
+    add_court()
     return pd.DataFrame(out, columns=["level_now", "serve", "return", "court", "event", "sr_gap", "simple", "n"],
                         index=df.index), players
+
+
+def match_features(ratings, id_a, id_b, tournament, surface, event_id=None):
+    """The same features for a match that hasn't been played. event_id: this event's tourney_id if it has begun."""
+    prior = SETTINGS["prior"]
+    a, b = ratings[id_a], ratings[id_b]
+    sa, sb, ra, rb = a.serve(prior), b.serve(prior), a.returning(prior), b.returning(prior)
+    key = (event_id, surface)
+    history = ratings.court.get((court_name(tournament), surface), (0.0, 0.0))
+    here = ratings.event.get(key, (0.0, 0.0))
+    level = ratings.base[surface]
+    return {"level_now": level[0] / level[1], "serve": (sa + sb) / 2, "return": (ra + rb) / 2,
+            "court": ratings.going_in.get(key, history[0] / (history[1] + SETTINGS["court_prior"])),
+            "event": here[0] / (here[1] + SETTINGS["event_prior"]), "sr_gap": (sa + ra - sb - rb) / 2,
+            "n": min(a.n, b.n)}
 
 
 def build(df, settings=None, elo_gap=None):
