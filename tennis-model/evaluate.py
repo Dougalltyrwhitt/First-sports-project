@@ -189,6 +189,39 @@ def test_grass_serve(preds, base, tune_mask, test_mask):
     return {"grass_serve_weight": best_v if keep else 0}
 
 
+ACE_SPEED_GRID = [0, 10, 20, 30, 40, 50, 60]
+SPEED_PREF_GRID = [0, 0.5, 1, 1.5, 2, 2.5, 3]
+
+
+def test_court_speed(preds, base, tune_mask, test_mask):
+    """
+    Court speed (see court_speed.py). Two rules, tuned together on 2021-2023:
+    big servers gain on fast courts and lose on slow ones, and players who have done
+    better on fast (or slow) courts are expected to again. They REPLACE the grass rule,
+    so they are compared with the model that has it. Same bar as the other rules:
+    kept only if 2024+ log loss falls by more than twice the noise.
+    """
+    trials = [{**base, "grass_serve_weight": 0, "ace_speed_weight": a, "speed_pref_weight": s}
+              for a in ACE_SPEED_GRID for s in SPEED_PREF_GRID]
+    tune = preds[tune_mask]
+    best = min(trials, key=lambda t: log_loss(apply_rules(tune, t)))
+    old = per_match_loss(apply_rules(preds[test_mask], base))
+    years, surface = preds.loc[test_mask, "date"].dt.year, preds.loc[test_mask, "surface"]
+    print("\nCourt speed (replaces the grass rule; change is v the model without court speed):")
+    for label, t in (("big server x speed only", {**best, "speed_pref_weight": 0}),
+                     ("speed preference only", {**best, "ace_speed_weight": 0}), ("BOTH", best)):
+        diff = per_match_loss(apply_rules(preds[test_mask], t)) - old
+        change, noise = diff.mean(), diff.std() / np.sqrt(len(diff))
+        by_year = " ".join("-" if d < 0 else "+" for d in diff.groupby(years).mean())
+        print(f"  {label:26s} strengths {t['ace_speed_weight']:>3} / {t['speed_pref_weight']:<4} "
+              f"test change {change:+.5f} (noise {noise:.5f}), each test year: {by_year}")
+    keep = (best["ace_speed_weight"] or best["speed_pref_weight"]) and change < -2 * noise
+    print("  By surface: " + ", ".join(f"{s} {d:+.5f}" for s, d in diff.groupby(surface).mean().items())
+          + f"  -> {'KEEP' if keep else 'OFF'}")
+    return {k: best[k] if keep else base.get(k, 0)
+            for k in ("grass_serve_weight", "ace_speed_weight", "speed_pref_weight")}
+
+
 def ranking_baseline(df, tune_mask, test_mask):
     """
     P(winner) = 1 / (1 + exp(-b * (log(loser_rank) - log(winner_rank)))).
@@ -226,6 +259,7 @@ def main():
     best, preds = test_points_won(df, best, plain, tune_mask, test_mask)
     best.update(test_rules(preds, best, tune_mask, test_mask))
     best.update(test_grass_serve(preds, {**best, "grass_serve_weight": 0}, tune_mask, test_mask))
+    best.update(test_court_speed(preds, best, tune_mask, test_mask))
     preds["p_winner"] = apply_rules(preds, best)
     print(f"Final settings: {best}")
     if best.get("margin_weight", 0):

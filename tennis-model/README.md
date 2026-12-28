@@ -164,6 +164,22 @@ What this means in tennis terms:
   than Elo expected, in both tuning and test years, but that's only just above
   luck. Worth re-testing as more data arrives.
 
+### Court speed (December 2026)
+
+`court_speed.py` rates every tournament's court from the aces hit there, allowing for who was playing
+(100 = average; typical hard 114, clay 75, grass 125). Fast examples: Brisbane 140, Bogota for clay 105.
+It uses only tournaments that started earlier. It picks up altitude and indoor conditions through the aces,
+but the data doesn't say indoor or outdoor, so a city with both on one surface gets a single mixed number.
+
+Two rules use it, and together they replace the big-server-on-grass rule:
+- **Big server x court speed** (30): the player with the higher ace rate gains points on fast courts, loses on slow ones.
+- **Speed preference** (2): players who have beaten expectations on faster (or slower) courts are expected to again.
+  Most of this one's gain comes from surface (clay v hard) rather than the individual court.
+
+Test log loss 0.5921 to **0.5914** (-0.0007, noise 0.0002): better in 2024 and 2025, very slightly worse in the
+part-year 2026. Against Betfair's 2024 closing prices the gap shrank by about an eighth, but Betfair is still sharper.
+`evaluate.py` re-tests it each run. Details: experiments/court_speed.
+
 ### Hard no-bet rules in price_match.py
 
 `price_match.py` still shows the price, but suggests no stake when:
@@ -200,11 +216,12 @@ is still unmeasured for Challenger/ITF.
 |------|---------|--------------|
 | 1 | `python download_data.py` | Downloads results 2015 to June 2026 into `data/` (about 50 MB) |
 | 1b | `python update_results.py` | Adds every ATP tour, qualifying and Challenger result since June 2026 and rebuilds the ratings. `price_match.py` also does this by itself when the last update is 12+ hours old |
-| 2 | `python evaluate.py` | Tunes and tests the model (takes about 5 minutes). Saves the best settings, and decides whether points-won ratings stay on |
+| 2 | `python evaluate.py` | Tunes and tests the model (takes 5 to 10 minutes). Saves the best settings, and decides whether points-won ratings stay on |
 | 3 | `python elo_model.py` | Saves current ratings to `outputs/ratings.csv` and prints the top players |
 | 4 | `python market_check.py` | Compares the model with Pinnacle on ATP tour matches (needs odds files, see below) |
 | 4b | `python betfair_check.py` | Compares the model with Betfair prices at every level, Challenger and ITF included, and old model v new (needs Betfair's historical data file, see below) |
-| 5 | `python price_match.py "Name One" "Name Two" clay --odds 1.85 1.95 --log` | Prices a match, shows the edge, logs it. Add `--tired-a` or `--tired-b` if a player played 3h+ yesterday |
+| 5 | `python price_match.py "Name One" "Name Two" clay --odds 1.85 1.95 --log` | Prices a match, shows the edge, logs it. Add `--tournament "Canberra"` to price in court speed. Add `--tired-a` or `--tired-b` if a player played 3h+ yesterday |
+| - | `python court_speed.py canberra` | Shows how fast a court is (leave the name off for the fastest and slowest) |
 | 6 | `python tracker.py` | Paper-trading report: profit, closing line value, model vs market |
 | - | `python betting_math.py` | Worked example of the betting maths |
 
@@ -373,7 +390,7 @@ features to test next, one at a time, measuring each with `evaluate.py` and
 - **Travel and scheduling.** Continent or time-zone changes, back-to-back weeks
   in different regions, the end of a long clay swing.
 - **Conditions within a surface.** Altitude (Bogota, Quito), indoor or outdoor,
-  ball type, a known fast or slow court. Elo treats all hard courts as the same.
+  ball type. Court speed is now measured from aces (see above), but not which of these caused it.
 - **Motivation and the calendar.** Points to defend, a player chasing a
   Slam-qualifying ranking cut-off, home wildcards, the last events of the
   season.
@@ -417,6 +434,7 @@ stops being fun, Gambling Help Online (gamblinghelponline.org.au,
 | `download_data.py` | Downloads results (archive of Jeff Sackmann's data) |
 | `update_results.py` | Adds ATP tour, qualifying and Challenger results since June 2026 (TennisMyLife) |
 | `elo_model.py` | Surface-aware Elo ratings |
+| `court_speed.py` | How fast each tournament's court is, from aces |
 | `evaluate.py` | Honest out-of-sample test and tuning |
 | `market_check.py` | Model vs Pinnacle on ATP tour matches |
 | `betting_math.py` | Implied probability, margin removal, EV, Kelly |
